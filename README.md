@@ -25,6 +25,8 @@ for malformed JSON, inaccessible files and invalid command arguments differ
 from Python exceptions. JSON compares structurally; object-key whitespace and
 ordering are not part of the JSON contract. Prose output preserves line order.
 Text uses the reference platform's line endings, including CRLF on Windows.
+Integer extension fields retain arbitrary precision, including values beyond
+unsigned 64-bit and below signed 64-bit ranges.
 
 ```text
 cargo test --locked
