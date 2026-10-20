@@ -1,0 +1,461 @@
+//! Ergonomic values over the session Codec's ordered, exact-number JSON parser.
+//! Object keys are always data; numbers carry only their parsed source text.
+use harness_session_codec::json::{self as codec, J};
+use std::{
+    borrow::Cow,
+    collections::BTreeSet,
+    fmt,
+    ops::{Index, IndexMut},
+};
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Value {
+    Null,
+    Bool(bool),
+    Number(Number),
+    String(String),
+    Array(Vec<Value>),
+    Object(Object),
+}
+#[derive(Clone, Debug, PartialEq)]
+pub struct Number(String);
+impl Number {
+    pub fn as_f64(&self) -> Option<f64> {
+        self.0.parse().ok()
+    }
+}
+impl fmt::Display for Number {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Object(Vec<(String, Value)>);
+impl Object {
+    pub fn get(&self, k: &str) -> Option<&Value> {
+        self.0.iter().find(|(key, _)| key == k).map(|(_, v)| v)
+    }
+    pub fn get_mut(&mut self, k: &str) -> Option<&mut Value> {
+        self.0.iter_mut().find(|(key, _)| key == k).map(|(_, v)| v)
+    }
+    pub fn insert(&mut self, k: String, v: Value) {
+        if let Some(old) = self.get_mut(&k) {
+            *old = v;
+        } else {
+            self.0.push((k, v));
+        }
+    }
+    pub fn retain(&mut self, mut keep: impl FnMut(&str, &Value) -> bool) {
+        self.0.retain(|(k, v)| keep(k, v));
+    }
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+    pub fn iter(&self) -> impl Iterator<Item = (&String, &Value)> {
+        self.0.iter().map(|(k, v)| (k, v))
+    }
+}
+impl<'a> IntoIterator for &'a Object {
+    type Item = (&'a String, &'a Value);
+    type IntoIter = std::iter::Map<
+        std::slice::Iter<'a, (String, Value)>,
+        fn(&'a (String, Value)) -> Self::Item,
+    >;
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter().map(|(k, v)| (k, v))
+    }
+}
+impl Value {
+    fn from_codec(v: &J) -> Self {
+        match v {
+            J::Null => Self::Null,
+            J::Bool(b) => Self::Bool(*b),
+            J::Num(n) => Self::Number(Number(n.clone())),
+            J::Str(s) => Self::String(s.clone()),
+            J::Arr(a) => Self::Array(a.iter().map(Self::from_codec).collect()),
+            J::Obj(o) => Self::Object(Object(
+                o.iter()
+                    .map(|(k, v)| (k.clone(), Self::from_codec(v)))
+                    .collect(),
+            )),
+        }
+    }
+    fn codec(&self) -> J {
+        match self {
+            Self::Null => J::Null,
+            Self::Bool(b) => J::Bool(*b),
+            Self::Number(n) => J::Num(n.0.clone()),
+            Self::String(s) => J::Str(s.clone()),
+            Self::Array(a) => J::Arr(a.iter().map(Self::codec).collect()),
+            Self::Object(o) => {
+                let mut out = codec::parse_ordered("{}").expect("empty object");
+                for (k, v) in o {
+                    out.put(k, v.codec());
+                }
+                out
+            }
+        }
+    }
+    pub fn get(&self, k: &str) -> Option<&Self> {
+        self.as_object()?.get(k)
+    }
+    pub fn as_str(&self) -> Option<&str> {
+        if let Self::String(s) = self {
+            Some(s)
+        } else {
+            None
+        }
+    }
+    pub fn as_array(&self) -> Option<&Vec<Self>> {
+        if let Self::Array(a) = self {
+            Some(a)
+        } else {
+            None
+        }
+    }
+    pub fn as_array_mut(&mut self) -> Option<&mut Vec<Self>> {
+        if let Self::Array(a) = self {
+            Some(a)
+        } else {
+            None
+        }
+    }
+    pub fn as_object(&self) -> Option<&Object> {
+        if let Self::Object(o) = self {
+            Some(o)
+        } else {
+            None
+        }
+    }
+    pub fn as_object_mut(&mut self) -> Option<&mut Object> {
+        if let Self::Object(o) = self {
+            Some(o)
+        } else {
+            None
+        }
+    }
+    pub fn as_u64(&self) -> Option<u64> {
+        if let Self::Number(n) = self {
+            n.0.parse().ok()
+        } else {
+            None
+        }
+    }
+    pub fn as_i64(&self) -> Option<i64> {
+        if let Self::Number(n) = self {
+            n.0.parse().ok()
+        } else {
+            None
+        }
+    }
+    pub fn is_null(&self) -> bool {
+        matches!(self, Self::Null)
+    }
+    pub fn is_number(&self) -> bool {
+        matches!(self, Self::Number(_))
+    }
+    pub fn is_boolean(&self) -> bool {
+        matches!(self, Self::Bool(_))
+    }
+    pub fn is_array(&self) -> bool {
+        matches!(self, Self::Array(_))
+    }
+    pub fn encode(&self) -> String {
+        self.codec().encode()
+    }
+}
+pub fn from_str(s: &str) -> Result<Value, String> {
+    match codec::parse_ordered(s) {
+        Ok(value) => Ok(Value::from_codec(&value)),
+        // The shared parser is stricter about containers than the reference.
+        // Keep its scalar decoder, while preserving last-value duplicate keys
+        // in their first position and the command's former 127-container bound.
+        Err(error) if error == "duplicate key" || error == "nesting limit" => {
+            let mut parser = Containers { text: s, pos: 0 };
+            let value = parser.value(0)?;
+            parser.ws();
+            if parser.pos != s.len() {
+                return Err("trailing bytes".into());
+            }
+            Ok(value)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+struct Containers<'a> {
+    text: &'a str,
+    pos: usize,
+}
+impl Containers<'_> {
+    fn peek(&self) -> Option<u8> {
+        self.text.as_bytes().get(self.pos).copied()
+    }
+    fn ws(&mut self) {
+        while self
+            .peek()
+            .is_some_and(|b| matches!(b, b' ' | b'\r' | b'\n' | b'\t'))
+        {
+            self.pos += 1;
+        }
+    }
+    fn string(&mut self) -> Result<Value, String> {
+        if self.peek() != Some(b'"') {
+            return Err("object key must be a string".into());
+        }
+        let start = self.pos;
+        self.pos += 1;
+        while let Some(b) = self.peek() {
+            self.pos += 1;
+            if b == b'\\' {
+                if self.peek().is_none() {
+                    break;
+                }
+                self.pos += 1;
+            } else if b == b'"' {
+                return codec::parse(&self.text[start..self.pos]).map(|v| Value::from_codec(&v));
+            }
+        }
+        Err("unterminated string".into())
+    }
+    fn value(&mut self, depth: usize) -> Result<Value, String> {
+        self.ws();
+        match self.peek() {
+            Some(b'"') => self.string(),
+            Some(open @ (b'{' | b'[')) => {
+                if depth >= 127 {
+                    return Err("nesting limit".into());
+                }
+                self.pos += 1;
+                self.ws();
+                let close = if open == b'{' { b'}' } else { b']' };
+                let mut object = Object::default();
+                let mut array = Vec::new();
+                if self.peek() == Some(close) {
+                    self.pos += 1;
+                    return Ok(if open == b'{' {
+                        Value::Object(object)
+                    } else {
+                        Value::Array(array)
+                    });
+                }
+                loop {
+                    if open == b'{' {
+                        self.ws();
+                        let key = self.string()?.as_str().unwrap().to_owned();
+                        self.ws();
+                        if self.peek() != Some(b':') {
+                            return Err("object colon".into());
+                        }
+                        self.pos += 1;
+                        object.insert(key, self.value(depth + 1)?);
+                    } else {
+                        array.push(self.value(depth + 1)?);
+                    }
+                    self.ws();
+                    match self.peek() {
+                        Some(b',') => {
+                            self.pos += 1;
+                        }
+                        Some(b) if b == close => {
+                            self.pos += 1;
+                            break;
+                        }
+                        _ => return Err("container separator".into()),
+                    }
+                }
+                Ok(if open == b'{' {
+                    Value::Object(object)
+                } else {
+                    Value::Array(array)
+                })
+            }
+            _ => {
+                let start = self.pos;
+                while self.peek().is_some_and(|b| {
+                    !matches!(b, b' ' | b'\r' | b'\n' | b'\t' | b',' | b']' | b'}')
+                }) {
+                    self.pos += 1;
+                }
+                codec::parse(&self.text[start..self.pos]).map(|v| Value::from_codec(&v))
+            }
+        }
+    }
+}
+pub fn from_slice(s: &[u8]) -> Result<Value, String> {
+    from_str(std::str::from_utf8(s).map_err(|e| e.to_string())?)
+}
+impl fmt::Display for Value {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.encode())
+    }
+}
+impl Index<&str> for Value {
+    type Output = Self;
+    fn index(&self, k: &str) -> &Self {
+        static NULL: Value = Value::Null;
+        self.get(k).unwrap_or(&NULL)
+    }
+}
+impl IndexMut<&str> for Value {
+    fn index_mut(&mut self, k: &str) -> &mut Self {
+        if self.is_null() {
+            *self = Self::Object(Object::default());
+        }
+        let o = self.as_object_mut().expect("object assignment");
+        if o.get(k).is_none() {
+            o.insert(k.into(), Self::Null);
+        }
+        o.get_mut(k).unwrap()
+    }
+}
+impl Index<usize> for Value {
+    type Output = Self;
+    fn index(&self, k: usize) -> &Self {
+        static NULL: Value = Value::Null;
+        self.as_array().and_then(|a| a.get(k)).unwrap_or(&NULL)
+    }
+}
+impl PartialEq<&str> for Value {
+    fn eq(&self, s: &&str) -> bool {
+        self.as_str() == Some(*s)
+    }
+}
+impl PartialEq<str> for Value {
+    fn eq(&self, s: &str) -> bool {
+        self.as_str() == Some(s)
+    }
+}
+impl PartialEq<bool> for Value {
+    fn eq(&self, b: &bool) -> bool {
+        matches!(self,Self::Bool(v) if v==b)
+    }
+}
+impl PartialEq<bool> for &Value {
+    fn eq(&self, b: &bool) -> bool {
+        **self == *b
+    }
+}
+
+/// Construction only; input decoding always goes through the Codec.
+pub trait ToValue {
+    fn to_value(&self) -> Value;
+}
+pub fn value(v: &(impl ToValue + ?Sized)) -> Value {
+    v.to_value()
+}
+impl ToValue for Value {
+    fn to_value(&self) -> Value {
+        self.clone()
+    }
+}
+impl<T: ToValue + ?Sized> ToValue for &T {
+    fn to_value(&self) -> Value {
+        T::to_value(*self)
+    }
+}
+impl ToValue for str {
+    fn to_value(&self) -> Value {
+        Value::String(self.into())
+    }
+}
+impl ToValue for String {
+    fn to_value(&self) -> Value {
+        Value::String(self.clone())
+    }
+}
+impl ToValue for Cow<'_, str> {
+    fn to_value(&self) -> Value {
+        Value::String(self.to_string())
+    }
+}
+impl ToValue for bool {
+    fn to_value(&self) -> Value {
+        Value::Bool(*self)
+    }
+}
+impl<T: ToValue> ToValue for Option<T> {
+    fn to_value(&self) -> Value {
+        self.as_ref().map_or(Value::Null, ToValue::to_value)
+    }
+}
+impl<T: ToValue> ToValue for Vec<T> {
+    fn to_value(&self) -> Value {
+        Value::Array(self.iter().map(ToValue::to_value).collect())
+    }
+}
+impl<T: ToValue, const N: usize> ToValue for [T; N] {
+    fn to_value(&self) -> Value {
+        Value::Array(self.iter().map(ToValue::to_value).collect())
+    }
+}
+impl<T: ToValue + Ord> ToValue for BTreeSet<T> {
+    fn to_value(&self) -> Value {
+        Value::Array(self.iter().map(ToValue::to_value).collect())
+    }
+}
+macro_rules! numbers{($($t:ty),*)=>{$(impl ToValue for $t{fn to_value(&self)->Value{Value::Number(Number(self.to_string()))}})*};}
+numbers!(u8, u16, u32, u64, usize, i8, i16, i32, i64, isize);
+impl ToValue for f64 {
+    fn to_value(&self) -> Value {
+        if self.is_finite() {
+            Value::Number(Number(serde_json::to_string(self).expect("finite float")))
+        } else {
+            Value::Null
+        }
+    }
+}
+
+#[macro_export]
+macro_rules! json {
+    (null)=>{$crate::value::Value::Null};
+    ([])=>{$crate::value::Value::Array(Vec::new())};
+    ([$($v:expr),* $(,)?])=>{$crate::value::Value::Array(vec![$($crate::value::value(&$v)),*])};
+    ({$($fields:tt)*})=>{{let mut object=$crate::value::Object::default();$crate::json!(@object object; $($fields)* ,);$crate::value::Value::Object(object)}};
+    (@object $o:ident; ,)=>{};
+    (@object $o:ident;)=>{};
+    (@object $o:ident; $k:literal : null, $($rest:tt)*)=>{{$o.insert($k.into(),$crate::value::Value::Null);$crate::json!(@object $o; $($rest)*);}};
+    (@object $o:ident; $k:literal : {$($v:tt)*}, $($rest:tt)*)=>{{$o.insert($k.into(),$crate::json!({$($v)*}));$crate::json!(@object $o; $($rest)*);}};
+    (@object $o:ident; $k:literal : [$($v:tt)*], $($rest:tt)*)=>{{$o.insert($k.into(),$crate::json!([$($v)*]));$crate::json!(@object $o; $($rest)*);}};
+    (@object $o:ident; $k:literal : $v:expr, $($rest:tt)*)=>{{$o.insert($k.into(),$crate::value::value(&$v));$crate::json!(@object $o; $($rest)*);}};
+    ($v:expr)=>{$crate::value::value(&$v)};
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn duplicate_keys_and_deep_containers_keep_previous_admission() {
+        let input = r#"{"z":1,"a":2,"z":3}"#;
+        assert_eq!(from_str(input).unwrap().encode(), r#"{"z":3,"a":2}"#);
+        for depth in [63, 64, 65, 70, 120, 127, 128, 129] {
+            for input in [
+                format!("{}0{}", "[".repeat(depth), "]".repeat(depth)),
+                format!("{}0{}", "{\"z\":".repeat(depth), "}".repeat(depth)),
+            ] {
+                let previous = serde_json::from_str::<serde_json::Value>(&input);
+                let current = from_str(&input);
+                assert_eq!(current.is_ok(), previous.is_ok(), "depth {depth}");
+                if let Ok(value) = current {
+                    assert_eq!(value.encode(), input);
+                }
+            }
+        }
+    }
+    #[test]
+    fn container_fallback_keeps_scalar_and_syntax_validation() {
+        for input in [
+            r#"{"x":1,"x":2,"bad":01}"#,
+            r#"{"x":1,"x":2,"bad":"\ud800"}"#,
+            r#"{"x":1,"x":2,}"#,
+            r#"{"x":1,"x":2,"bad":[1,]}"#,
+        ] {
+            assert!(from_str(input).is_err(), "{input}");
+        }
+        let input = r#"{"z":18446744073709551617,"a":{"$serde_json::private::Number":"not-a-number"},"z":-9223372036854775809}"#;
+        assert_eq!(
+            from_str(input).unwrap().encode(),
+            r#"{"z":-9223372036854775809,"a":{"$serde_json::private::Number":"not-a-number"}}"#
+        );
+    }
+}

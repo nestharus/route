@@ -48,7 +48,7 @@ fn run() -> Result<(), String> {
     let index = index.ok_or("select --index or ROUTE_INDEX")?;
     let r = artifact_route::route(&typ, layer.as_deref(), &index, reference)?;
     let output = if json {
-        serde_json::to_string_pretty(&r).map_err(|e| e.to_string())?
+        r.encode()
     } else {
         artifact_route::text(&r)
     };

@@ -10,7 +10,8 @@ name = "route"
 path = "src/main.rs"
 
 [dependencies]
-serde_json = { version = "=1.0.149", features = ["arbitrary_precision"] }
+serde_json = "=1.0.149"
+harness-capabilities = { git = "https://github.com/nestharus/harness-capabilities.git", rev = "2731c07d262a96c4341271ce3fdae5130e11bc84" }
 fancy-regex = "=0.17.0"
 
 [profile.release]

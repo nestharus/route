@@ -16,6 +16,7 @@ name = "artifact-route"
 version = "0.1.0"
 dependencies = [
  "fancy-regex",
+ "harness-capabilities",
  "serde_json",
 ]
 
@@ -44,6 +45,11 @@ dependencies = [
  "regex-automata",
  "regex-syntax",
 ]
+
+[[package]]
+name = "harness-capabilities"
+version = "0.2.0"
+source = "git+https://github.com/nestharus/harness-capabilities.git?rev=2731c07d262a96c4341271ce3fdae5130e11bc84#2731c07d262a96c4341271ce3fdae5130e11bc84"
 
 [[package]]
 name = "itoa"

@@ -1,11 +1,12 @@
 //! Read-only family routing in manifest order.
 use fancy_regex::Regex;
-use serde_json::{Value as V, json};
+pub mod value;
 use std::{
     collections::BTreeSet,
     fs,
     path::{Component, Path, PathBuf},
 };
+use value::Value as V;
 
 pub type Result<T> = std::result::Result<T, String>;
 pub fn matches(t: &str, q: &str) -> bool {
@@ -70,7 +71,7 @@ fn slash(p: &Path) -> String {
     p.to_string_lossy().replace('\\', "/")
 }
 fn load(p: &Path) -> Result<V> {
-    serde_json::from_slice(&fs::read(p).map_err(|e| e.to_string())?).map_err(|e| e.to_string())
+    value::from_slice(&fs::read(p).map_err(|e| e.to_string())?).map_err(|e| e.to_string())
 }
 fn brief(key: &str, f: &V) -> V {
     json!({"id":key,"name":default(f,"name",json!("")),"kind":default(f,"kind",json!("observer")),"layer":f["layer"],"status":default(f,"status",json!("active")),"artifact_types":default(f,"artifact_types",json!([])),"path":f["_path"],"calibration":f["calibration"]["status"]})

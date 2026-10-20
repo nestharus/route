@@ -23,7 +23,7 @@ fn extension_roundtrip(number: &str, case: &str) {
         .unwrap();
     assert!(out.status.success());
     assert!(out.stderr.is_empty());
-    let value: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let value = artifact_route::value::from_slice(&out.stdout).unwrap();
     assert_eq!(
         value["assemblers"][0]["hand_offs"][0]["expected_count"].to_string(),
         number
