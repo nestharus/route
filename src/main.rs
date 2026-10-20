@@ -47,14 +47,19 @@ fn run() -> Result<(), String> {
     }
     let index = index.ok_or("select --index or ROUTE_INDEX")?;
     let r = artifact_route::route(&typ, layer.as_deref(), &index, reference)?;
-    println!(
-        "{}",
-        if json {
-            serde_json::to_string_pretty(&r).map_err(|e| e.to_string())?
-        } else {
-            artifact_route::text(&r)
-        }
-    );
+    let output = if json {
+        serde_json::to_string_pretty(&r).map_err(|e| e.to_string())?
+    } else {
+        artifact_route::text(&r)
+    };
+    let output = format!("{output}\n");
+    #[cfg(windows)]
+    let output = output.replace('\n', "\r\n");
+    use std::io::Write;
+    std::io::stdout()
+        .lock()
+        .write_all(output.as_bytes())
+        .map_err(|e| e.to_string())?;
     Ok(())
 }
 fn main() {

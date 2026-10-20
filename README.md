@@ -24,6 +24,7 @@ Missing manifests or unresolved families appear as limits. Native diagnostics
 for malformed JSON, inaccessible files and invalid command arguments differ
 from Python exceptions. JSON compares structurally; object-key whitespace and
 ordering are not part of the JSON contract. Prose output preserves line order.
+Text uses the reference platform's line endings, including CRLF on Windows.
 
 ```text
 cargo test --locked
