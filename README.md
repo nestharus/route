@@ -22,8 +22,8 @@ table. Ranges expand before individual tokens, observer identifiers deduplicate
 within each prose row, and the result records that prose supplied the evidence.
 Missing manifests or unresolved families appear as limits. Native diagnostics
 for malformed JSON, inaccessible files and invalid command arguments differ
-from Python exceptions. JSON compares structurally; object-key whitespace and
-ordering are not part of the JSON contract. Prose output preserves line order.
+from Python exceptions. JSON uses compact whitespace and preserves input object
+key order; values compare structurally. Prose output preserves line order.
 Text uses the reference platform's line endings, including CRLF on Windows.
 Integer extension fields retain arbitrary precision, including values beyond
 unsigned 64-bit and below signed 64-bit ranges.
