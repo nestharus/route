@@ -10,7 +10,7 @@ name = "route"
 path = "src/main.rs"
 
 [dependencies]
-python-codepoints = { git = "https://github.com/nestharus/python-codepoints.git", rev = "71e8ec035611f785d0f884a0842285a3068a5d51" }
+python-codepoints = { git = "https://github.com/nestharus/python-codepoints.git", rev = "ccb9e949d53131c83309e39cd67becdb393f0108" }
 serde_json = "=1.0.149"
 harness-capabilities = { git = "https://github.com/nestharus/harness-capabilities.git", rev = "2731c07d262a96c4341271ce3fdae5130e11bc84" }
 fancy-regex = "=0.17.0"

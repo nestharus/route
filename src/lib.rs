@@ -57,21 +57,18 @@ fn clean(path: &Path) -> PathBuf {
     }
     out
 }
-fn resolve(root: &Path, rel: &PyString) -> PathBuf {
+fn resolve(root: &Path, rel: &PyString) -> Result<PathBuf> {
     let end = rel.find('#').unwrap_or(rel.len());
-    let suffix = python_codepoints::regex::Regex::new(r":\d+$").expect("constant regex");
-    let end = suffix
-        .find(&rel.slice(0..end))
-        .expect("constant path suffix regex")
-        .map_or(end, |m| m.start);
+    let suffix = python_codepoints::regex::Regex::new(r":\d+$")?;
+    let end = suffix.find(&rel.slice(0..end))?.map_or(end, |m| m.start);
     let rel = rel.slice(0..end).to_os();
-    if rel.is_empty() {
+    Ok(if rel.is_empty() {
         root.to_owned()
     } else if Path::new(&rel).is_absolute() {
         PathBuf::from(&rel)
     } else {
         clean(&root.join(&rel))
-    }
+    })
 }
 fn slash(p: &Path) -> PyString {
     PyString::from_os(p.as_os_str()).slashes()
@@ -158,8 +155,17 @@ pub fn prose(path: &Path) -> Option<Vec<V>> {
 }
 
 pub fn route(typ: &str, layer: Option<&str>, index: &str, include_reference: bool) -> Result<V> {
-    let input = load(Path::new(index))?;
-    let absolute = std::path::absolute(index).map_err(|e| e.to_string())?;
+    route_points(&typ.into(), layer, &index.into(), include_reference)
+}
+pub fn route_points(
+    typ: &PyString,
+    layer: Option<&str>,
+    index: &PyString,
+    include_reference: bool,
+) -> Result<V> {
+    let index_os = index.to_os();
+    let input = load(Path::new(&index_os))?;
+    let absolute = std::path::absolute(&index_os).map_err(|e| e.to_string())?;
     let base = absolute.parent().ok_or("index parent missing")?;
     let mut families: Vec<(PyString, V)> = Vec::new();
     let mut limits = Vec::<PyString>::new();
@@ -214,7 +220,7 @@ pub fn route(typ: &str, layer: Option<&str>, index: &str, include_reference: boo
             f["_path"] = json!(slash(&resolve(
                 &root,
                 f["path"].as_pystr().unwrap_or(&PyString::default())
-            )));
+            )?));
             if let Some((_, old)) = families.iter_mut().find(|(k, _)| k == &key) {
                 *old = f
             } else {
@@ -229,8 +235,8 @@ pub fn route(typ: &str, layer: Option<&str>, index: &str, include_reference: boo
                 t == "*"
                     || typ == "*"
                     || t == typ
-                    || t.starts_scalar(&format!("{typ}/"))
-                    || (!t.has_lone() && typ.starts_with(&format!("{t}/")))
+                    || t.starts_with(&PyString::format("{}/", std::slice::from_ref(typ)))
+                    || typ.starts_with(&PyString::format("{}/", std::slice::from_ref(t)))
             })
         })
     };
@@ -359,7 +365,7 @@ pub fn route(typ: &str, layer: Option<&str>, index: &str, include_reference: boo
         })
         .collect();
     Ok(
-        json!({"artifact_type":typ,"layer":layer,"index":index.replace('\\',"/"),"assemblers":assemblers,"observers":obs,"producers":producers,"packet_builders":packets,"limits":limits}),
+        json!({"artifact_type":typ,"layer":layer,"index":index.clone().slashes(),"assemblers":assemblers,"observers":obs,"producers":producers,"packet_builders":packets,"limits":limits}),
     )
 }
 pub fn text(r: &V) -> PyString {

@@ -1,17 +1,18 @@
+use artifact_route::pystring::PyString;
 use std::env;
 fn run() -> Result<(), String> {
-    let mut args = env::args().skip(1);
+    let mut args = env::args_os().skip(1).map(|s| PyString::from_os(&s));
     let mut typ = None;
     let mut layer = None;
-    let mut index = env::var("ROUTE_INDEX").ok();
+    let mut index = env::var_os("ROUTE_INDEX").map(|s| PyString::from_os(&s));
     let mut reference = false;
     let mut json = false;
     while let Some(arg) = args.next() {
         let (flag, inline) = arg
-            .split_once('=')
-            .map(|(k, v)| (k, Some(v.to_owned())))
-            .unwrap_or((&arg, None));
-        match flag {
+            .find('=')
+            .map(|i| (arg.slice(0..i), Some(arg.slice(i + 1..arg.len()))))
+            .unwrap_or((arg.clone(), None));
+        match flag.as_str().unwrap_or("") {
             "--help" | "-h" => {
                 println!(
                     "route TYPE [--index INDEX | ROUTE_INDEX] [--layer LAYER] [--include-reference] [--json]"
@@ -34,19 +35,28 @@ fn run() -> Result<(), String> {
             }
             "--include-reference" => reference = true,
             "--json" => json = true,
-            _ if !arg.starts_with('-') && typ.is_none() => typ = Some(arg),
-            _ => return Err(format!("unrecognized argument: {arg}")),
+            _ if !arg.starts_scalar("-") && typ.is_none() => typ = Some(arg),
+            _ => return Err(format!("unrecognized argument: {}", arg.quote(true))),
         }
     }
     let typ = typ.ok_or("artifact type required")?;
-    if layer
-        .as_ref()
-        .is_some_and(|l| !["artifact_quality", "alignment", "exploration"].contains(&l.as_str()))
-    {
+    if layer.as_ref().is_some_and(|l| {
+        ![
+            Some("artifact_quality"),
+            Some("alignment"),
+            Some("exploration"),
+        ]
+        .contains(&l.as_str())
+    }) {
         return Err("invalid layer".into());
     }
     let index = index.ok_or("select --index or ROUTE_INDEX")?;
-    let r = artifact_route::route(&typ, layer.as_deref(), &index, reference)?;
+    let r = artifact_route::route_points(
+        &typ,
+        layer.as_ref().and_then(PyString::as_str),
+        &index,
+        reference,
+    )?;
     let output = if json {
         if r.has_lone() {
             return Err("UnicodeEncodeError: utf-8 cannot encode isolated surrogate".into());

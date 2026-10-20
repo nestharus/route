@@ -57,6 +57,11 @@ for scalar strings. Windows paths preserve UTF-16 units, and path-suffix regex
 selection uses the shared checked code-point adapter. The strict Codec's own
 admission remains unchanged.
 
+Arguments and the optional index environment value enter through OS strings.
+On Windows, UTF-16 units become complete Python code-point strings; an explicitly
+named non-scalar index reaches the same strict output failure as the reference.
+Data-dependent suffix-matching errors propagate as clean command errors.
+
 ```text
 cargo test --locked
 cargo build --release --locked
