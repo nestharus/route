@@ -48,6 +48,15 @@ are retained where Python rewrites decoded values. Examples are `1e2` versus
 `1.2345678901234567`, and `1e-400` versus `0.0`. The decoded values compare equal.
 Exact large integers and recursive object key order remain preserved.
 
+String storage is shared with the audit front through the pinned
+`python-codepoints` crate. It stores Python's complete code-point sequence,
+including isolated surrogates. Equality, ordering and hashing use that sequence;
+observer-source sets therefore use Python code-point order. There is no implicit
+replacement-character analysis view. The optional UTF-8 view is available only
+for scalar strings. Windows paths preserve UTF-16 units, and path-suffix regex
+selection uses the shared checked code-point adapter. The strict Codec's own
+admission remains unchanged.
+
 ```text
 cargo test --locked
 cargo build --release --locked

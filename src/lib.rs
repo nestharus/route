@@ -59,11 +59,11 @@ fn clean(path: &Path) -> PathBuf {
 }
 fn resolve(root: &Path, rel: &PyString) -> PathBuf {
     let end = rel.find('#').unwrap_or(rel.len());
-    let end = rx(r":\d+$")
-        .find(&rel[..end])
-        .ok()
-        .flatten()
-        .map_or(end, |m| m.start());
+    let suffix = python_codepoints::regex::Regex::new(r":\d+$").expect("constant regex");
+    let end = suffix
+        .find(&rel.slice(0..end))
+        .expect("constant path suffix regex")
+        .map_or(end, |m| m.start);
     let rel = rel.slice(0..end).to_os();
     if rel.is_empty() {
         root.to_owned()

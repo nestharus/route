@@ -46,7 +46,7 @@ fn witness(marker: &str, case: &str) {
             .as_object()
             .unwrap()
             .iter()
-            .map(|(k, _)| k.as_str())
+            .map(|(k, _)| k.as_str().unwrap())
             .collect::<Vec<_>>(),
         vec!["z", "a", "middle"]
     );
@@ -55,7 +55,7 @@ fn witness(marker: &str, case: &str) {
             .as_object()
             .unwrap()
             .iter()
-            .map(|(k, _)| k.as_str())
+            .map(|(k, _)| k.as_str().unwrap())
             .collect::<Vec<_>>(),
         vec!["tail", "first"]
     );

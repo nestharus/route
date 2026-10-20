@@ -49,7 +49,7 @@ impl Object {
             self.0.push((k, v));
         }
     }
-    pub fn retain(&mut self, mut keep: impl FnMut(&str, &Value) -> bool) {
+    pub fn retain(&mut self, mut keep: impl FnMut(&PyString, &Value) -> bool) {
         self.0.retain(|(k, v)| keep(k, v));
     }
     pub fn is_empty(&self) -> bool {
@@ -89,7 +89,7 @@ impl Value {
     }
     pub fn as_str(&self) -> Option<&str> {
         if let Self::String(s) = self {
-            Some(s)
+            s.as_str()
         } else {
             None
         }
