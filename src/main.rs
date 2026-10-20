@@ -1,0 +1,65 @@
+use std::env;
+fn run() -> Result<(), String> {
+    let mut args = env::args().skip(1);
+    let mut typ = None;
+    let mut layer = None;
+    let mut index = env::var("ROUTE_INDEX").ok();
+    let mut reference = false;
+    let mut json = false;
+    while let Some(arg) = args.next() {
+        let (flag, inline) = arg
+            .split_once('=')
+            .map(|(k, v)| (k, Some(v.to_owned())))
+            .unwrap_or((&arg, None));
+        match flag {
+            "--help" | "-h" => {
+                println!(
+                    "route TYPE [--index INDEX | ROUTE_INDEX] [--layer LAYER] [--include-reference] [--json]"
+                );
+                return Ok(());
+            }
+            "--index" => {
+                index = Some(
+                    inline
+                        .or_else(|| args.next())
+                        .ok_or("--index requires a value")?,
+                )
+            }
+            "--layer" => {
+                layer = Some(
+                    inline
+                        .or_else(|| args.next())
+                        .ok_or("--layer requires a value")?,
+                )
+            }
+            "--include-reference" => reference = true,
+            "--json" => json = true,
+            _ if !arg.starts_with('-') && typ.is_none() => typ = Some(arg),
+            _ => return Err(format!("unrecognized argument: {arg}")),
+        }
+    }
+    let typ = typ.ok_or("artifact type required")?;
+    if layer
+        .as_ref()
+        .is_some_and(|l| !["artifact_quality", "alignment", "exploration"].contains(&l.as_str()))
+    {
+        return Err("invalid layer".into());
+    }
+    let index = index.ok_or("select --index or ROUTE_INDEX")?;
+    let r = artifact_route::route(&typ, layer.as_deref(), &index, reference)?;
+    println!(
+        "{}",
+        if json {
+            serde_json::to_string_pretty(&r).map_err(|e| e.to_string())?
+        } else {
+            artifact_route::text(&r)
+        }
+    );
+    Ok(())
+}
+fn main() {
+    if let Err(e) = run() {
+        eprintln!("route: {e}");
+        std::process::exit(2)
+    }
+}
