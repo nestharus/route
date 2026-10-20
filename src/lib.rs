@@ -1,12 +1,13 @@
 //! Read-only family routing in manifest order.
 use fancy_regex::Regex;
+pub mod pystring;
 pub mod value;
 use std::{
     collections::BTreeSet,
     fs,
     path::{Component, Path, PathBuf},
 };
-use value::Value as V;
+use value::{PyString, Value as V};
 
 pub type Result<T> = std::result::Result<T, String>;
 pub fn matches(t: &str, q: &str) -> bool {
@@ -16,12 +17,12 @@ pub fn matches(t: &str, q: &str) -> bool {
         || t.starts_with(&format!("{q}/"))
         || q.starts_with(&format!("{t}/"))
 }
-fn string(v: &V) -> String {
+fn string(v: &V) -> PyString {
     match v {
         V::String(s) => s.clone(),
         V::Null => "None".into(),
         V::Bool(b) => if *b { "True" } else { "False" }.into(),
-        _ => v.to_string(),
+        _ => v.to_string().into(),
     }
 }
 fn truth(v: &V) -> bool {
@@ -56,24 +57,29 @@ fn clean(path: &Path) -> PathBuf {
     }
     out
 }
-fn resolve(root: &Path, rel: &str) -> PathBuf {
-    let rel = rel.split('#').next().unwrap_or("");
-    let rel = rx(r":\d+$").replace(rel, "");
+fn resolve(root: &Path, rel: &PyString) -> PathBuf {
+    let end = rel.find('#').unwrap_or(rel.len());
+    let end = rx(r":\d+$")
+        .find(&rel[..end])
+        .ok()
+        .flatten()
+        .map_or(end, |m| m.start());
+    let rel = rel.slice(0..end).to_os();
     if rel.is_empty() {
         root.to_owned()
-    } else if Path::new(rel.as_ref()).is_absolute() {
-        PathBuf::from(rel.as_ref())
+    } else if Path::new(&rel).is_absolute() {
+        PathBuf::from(&rel)
     } else {
-        clean(&root.join(rel.as_ref()))
+        clean(&root.join(&rel))
     }
 }
-fn slash(p: &Path) -> String {
-    p.to_string_lossy().replace('\\', "/")
+fn slash(p: &Path) -> PyString {
+    PyString::from_os(p.as_os_str()).slashes()
 }
 fn load(p: &Path) -> Result<V> {
     value::from_slice(&fs::read(p).map_err(|e| e.to_string())?).map_err(|e| e.to_string())
 }
-fn brief(key: &str, f: &V) -> V {
+fn brief(key: &PyString, f: &V) -> V {
     json!({"id":key,"name":default(f,"name",json!("")),"kind":default(f,"kind",json!("observer")),"layer":f["layer"],"status":default(f,"status",json!("active")),"artifact_types":default(f,"artifact_types",json!([])),"path":f["_path"],"calibration":f["calibration"]["status"]})
 }
 
@@ -155,28 +161,34 @@ pub fn route(typ: &str, layer: Option<&str>, index: &str, include_reference: boo
     let input = load(Path::new(index))?;
     let absolute = std::path::absolute(index).map_err(|e| e.to_string())?;
     let base = absolute.parent().ok_or("index parent missing")?;
-    let mut families: Vec<(String, V)> = Vec::new();
-    let mut limits = Vec::<String>::new();
+    let mut families: Vec<(PyString, V)> = Vec::new();
+    let mut limits = Vec::<PyString>::new();
     for entry in arr(&input["manifests"]) {
         let path = entry["path"]
-            .as_str()
+            .as_pystr()
             .ok_or("manifest entry path must be a string")?;
-        let mp = if Path::new(path).is_absolute() {
-            PathBuf::from(path)
+        let path = path.to_os();
+        let mp = if Path::new(&path).is_absolute() {
+            PathBuf::from(&path)
         } else {
-            clean(&base.join(path))
+            clean(&base.join(&path))
         };
         let manifest = match load(&mp) {
             Ok(v) => v,
             Err(e) => {
                 limits.push(if !mp.exists() {
-                    format!(
+                    PyString::format(
                         "manifest not found: {} ({})",
-                        mp.display(),
-                        string(&default(&entry, "repo", json!("?")))
+                        &[
+                            PyString::from_os(mp.as_os_str()),
+                            string(&default(&entry, "repo", json!("?"))),
+                        ],
                     )
                 } else {
-                    format!("manifest unreadable: {} ({e})", mp.display())
+                    PyString::format(
+                        "manifest unreadable: {} ({})",
+                        &[PyString::from_os(mp.as_os_str()), e.into()],
+                    )
                 });
                 continue;
             }
@@ -187,15 +199,22 @@ pub fn route(typ: &str, layer: Option<&str>, index: &str, include_reference: boo
             default(&entry, "repo", json!("?")),
         ));
         let root = default(&manifest, "root", json!("."));
-        let root = Path::new(root.as_str().ok_or("manifest root must be string")?);
+        let root = root
+            .as_pystr()
+            .ok_or("manifest root must be string")?
+            .to_os();
+        let root = Path::new(&root);
         let root = if root.is_absolute() {
             root.to_owned()
         } else {
             clean(&mp.parent().ok_or("manifest parent missing")?.join(root))
         };
         for mut f in arr(&manifest["families"]) {
-            let key = format!("{repo}/{}", string(&f["id"]));
-            f["_path"] = json!(slash(&resolve(&root, f["path"].as_str().unwrap_or(""))));
+            let key = PyString::format("{}/{}", &[repo.clone(), string(&f["id"])]);
+            f["_path"] = json!(slash(&resolve(
+                &root,
+                f["path"].as_pystr().unwrap_or(&PyString::default())
+            )));
             if let Some((_, old)) = families.iter_mut().find(|(k, _)| k == &key) {
                 *old = f
             } else {
@@ -205,9 +224,15 @@ pub fn route(typ: &str, layer: Option<&str>, index: &str, include_reference: boo
     }
     let usable = |f: &V| include_reference || f["status"] != "reference";
     let matching = |f: &V| {
-        arr(&f["artifact_types"])
-            .iter()
-            .any(|v| v.as_str().is_some_and(|t| matches(t, typ)))
+        arr(&f["artifact_types"]).iter().any(|v| {
+            v.as_pystr().is_some_and(|t| {
+                t == "*"
+                    || typ == "*"
+                    || t == typ
+                    || t.starts_scalar(&format!("{typ}/"))
+                    || (!t.has_lone() && typ.starts_with(&format!("{t}/")))
+            })
+        })
     };
     let drawn = |kind: &str| {
         families
@@ -221,17 +246,23 @@ pub fn route(typ: &str, layer: Option<&str>, index: &str, include_reference: boo
             .collect::<Vec<_>>()
     };
     let mut assemblers = Vec::new();
-    let mut observers: Vec<(String, V, BTreeSet<String>)> = Vec::new();
+    let mut observers: Vec<(PyString, V, BTreeSet<PyString>)> = Vec::new();
     for (key, f) in families
         .iter()
         .filter(|(_, f)| f["kind"] == "assembler" && usable(f) && matching(f))
     {
         let (rows, source) = if f["hand_offs"].is_null() {
             (
-                prose(Path::new(f["_path"].as_str().unwrap_or(""))).unwrap_or_else(|| {
-                    limits.push(format!(
-                        "{key}: no hand_offs field and no readable section 6 table in {}",
-                        string(&f["_path"])
+                prose(Path::new(
+                    &f["_path"]
+                        .as_pystr()
+                        .unwrap_or(&PyString::default())
+                        .to_os(),
+                ))
+                .unwrap_or_else(|| {
+                    limits.push(PyString::format(
+                        "{}: no hand_offs field and no readable section 6 table in {}",
+                        &[key.clone(), string(&f["_path"])],
                     ));
                     vec![]
                 }),
@@ -251,23 +282,26 @@ pub fn route(typ: &str, layer: Option<&str>, index: &str, include_reference: boo
             row["source"] = default(&r, "source", json!(source));
             row["observers"] = json!([]);
             if !truth(&r["observers"]) && !truth(&r["judge"]) && !truth(&r["judged_by_text"]) {
-                limits.push(format!(
-                    "{key}: hand-off '{}' names neither observers nor a judge",
-                    string(&r["interim"])
+                limits.push(PyString::format(
+                    "{}: hand-off '{}' names neither observers nor a judge",
+                    &[key.clone(), string(&r["interim"])],
                 ))
             }
             for oid in arr(&r["observers"]) {
                 row["observers"].as_array_mut().unwrap().push(oid.clone());
-                let oid = oid.as_str().ok_or("observer id must be string")?;
+                let oid = oid.as_pystr().ok_or("observer id must be string")?;
                 let Some((_, o)) = families.iter().find(|(k, _)| k == oid) else {
-                    limits.push(format!(
-                        "{key}: hand-off '{}' names {oid}, which is not in the index",
-                        string(&r["interim"])
+                    limits.push(PyString::format(
+                        "{}: hand-off '{}' names {}, which is not in the index",
+                        &[key.clone(), string(&r["interim"]), oid.clone()],
                     ));
                     continue;
                 };
                 if o["status"] == "reference" {
-                    limits.push(format!("{oid} is a reference family (a source copy kept for lineage), named by {key}"))
+                    limits.push(PyString::format(
+                        "{} is a reference family (a source copy kept for lineage), named by {}",
+                        &[oid.clone(), key.clone()],
+                    ))
                 }
                 let pos = if let Some(i) = observers.iter().position(|(k, _, _)| k == oid) {
                     i
@@ -328,70 +362,81 @@ pub fn route(typ: &str, layer: Option<&str>, index: &str, include_reference: boo
         json!({"artifact_type":typ,"layer":layer,"index":index.replace('\\',"/"),"assemblers":assemblers,"observers":obs,"producers":producers,"packet_builders":packets,"limits":limits}),
     )
 }
-pub fn text(r: &V) -> String {
-    let mut out = vec![format!(
+pub fn text(r: &V) -> PyString {
+    let f = PyString::format;
+    let mut out = vec![f(
         "artifact type {}{}:",
-        string(&r["artifact_type"]),
-        if truth(&r["layer"]) {
-            format!(", layer {}", string(&r["layer"]))
-        } else {
-            String::new()
-        }
+        &[
+            string(&r["artifact_type"]),
+            if truth(&r["layer"]) {
+                f(", layer {}", &[string(&r["layer"])])
+            } else {
+                "".into()
+            },
+        ],
     )];
     for a in arr(&r["assemblers"]) {
-        out.push(format!(
+        out.push(f(
             "  assembler {} ({}; hand-offs {})",
-            string(&a["id"]),
-            string(&a["status"]),
-            string(&a["hand_offs_source"])
+            &[
+                string(&a["id"]),
+                string(&a["status"]),
+                string(&a["hand_offs_source"]),
+            ],
         ));
         for h in arr(&a["hand_offs"]) {
-            let join = |v: &V| arr(v).iter().map(string).collect::<Vec<_>>().join(", ");
+            let join = |v: &V| PyString::join(&arr(v).iter().map(string).collect::<Vec<_>>(), ", ");
             let mut who = if truth(&h["observers"]) {
                 join(&h["observers"])
             } else {
-                format!(
+                f(
                     "judge: {}",
-                    string(if truth(&h["judge"]) {
+                    &[string(if truth(&h["judge"]) {
                         &h["judge"]
                     } else {
                         &h["judged_by_text"]
-                    })
+                    })],
                 )
             };
             if truth(&h["tool"]) {
-                who += &format!(" ({})", string(&h["tool"]))
+                who.append(&f(" ({})", &[string(&h["tool"])]))
             }
             if truth(&h["perspectives"]) {
-                who += &format!(" [perspectives {}]", join(&h["perspectives"]))
+                who.append(&f(" [perspectives {}]", &[join(&h["perspectives"])]))
             }
-            out.push(format!(
-                "    {}: {who}{}{}",
-                string(&h["interim"]),
-                if h["select"] == "bearing" {
-                    " [select bearing]"
-                } else {
-                    ""
-                },
-                if h["source"] != "declared" {
-                    format!(" ({})", string(&h["source"]))
-                } else {
-                    String::new()
-                }
+            out.push(f(
+                "    {}: {}{}{}",
+                &[
+                    string(&h["interim"]),
+                    who,
+                    if h["select"] == "bearing" {
+                        " [select bearing]".into()
+                    } else {
+                        "".into()
+                    },
+                    if h["source"] != "declared" {
+                        f(" ({})", &[string(&h["source"])])
+                    } else {
+                        "".into()
+                    },
+                ],
             ));
         }
     }
     if arr(&r["assemblers"]).is_empty() {
         out.push("  no assembler for this type; observers drawn by artifact type".into())
     }
-    out.push(format!(
-        "  observers: {}; producers: {}; packet builders: {}",
-        arr(&r["observers"]).len(),
-        arr(&r["producers"]).len(),
-        arr(&r["packet_builders"]).len()
-    ));
-    for l in arr(&r["limits"]) {
-        out.push(format!("  limit: {}", string(&l)))
+    out.push(
+        format!(
+            "  observers: {}; producers: {}; packet builders: {}",
+            arr(&r["observers"]).len(),
+            arr(&r["producers"]).len(),
+            arr(&r["packet_builders"]).len()
+        )
+        .into(),
+    );
+    for limit in arr(&r["limits"]) {
+        out.push(f("  limit: {}", &[string(&limit)]))
     }
-    out.join("\n")
+    PyString::join(&out, "\n")
 }

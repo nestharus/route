@@ -1,5 +1,6 @@
 //! Ergonomic values over the session Codec's ordered, exact-number JSON parser.
 //! Object keys are always data; numbers carry only their parsed source text.
+pub use crate::pystring::PyString;
 use harness_session_codec::json::{self as codec, J};
 use std::{
     borrow::Cow,
@@ -13,7 +14,7 @@ pub enum Value {
     Null,
     Bool(bool),
     Number(Number),
-    String(String),
+    String(PyString),
     Array(Vec<Value>),
     Object(Object),
 }
@@ -30,16 +31,19 @@ impl fmt::Display for Number {
     }
 }
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct Object(Vec<(String, Value)>);
+pub struct Object(Vec<(PyString, Value)>);
 impl Object {
     pub fn get(&self, k: &str) -> Option<&Value> {
+        self.0.iter().find(|(key, _)| key == k).map(|(_, v)| v)
+    }
+    pub fn get_string(&self, k: &PyString) -> Option<&Value> {
         self.0.iter().find(|(key, _)| key == k).map(|(_, v)| v)
     }
     pub fn get_mut(&mut self, k: &str) -> Option<&mut Value> {
         self.0.iter_mut().find(|(key, _)| key == k).map(|(_, v)| v)
     }
-    pub fn insert(&mut self, k: String, v: Value) {
-        if let Some(old) = self.get_mut(&k) {
+    pub fn insert(&mut self, k: PyString, v: Value) {
+        if let Some((_, old)) = self.0.iter_mut().find(|(key, _)| key == &k) {
             *old = v;
         } else {
             self.0.push((k, v));
@@ -51,15 +55,15 @@ impl Object {
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
-    pub fn iter(&self) -> impl Iterator<Item = (&String, &Value)> {
+    pub fn iter(&self) -> impl Iterator<Item = (&PyString, &Value)> {
         self.0.iter().map(|(k, v)| (k, v))
     }
 }
 impl<'a> IntoIterator for &'a Object {
-    type Item = (&'a String, &'a Value);
+    type Item = (&'a PyString, &'a Value);
     type IntoIter = std::iter::Map<
-        std::slice::Iter<'a, (String, Value)>,
-        fn(&'a (String, Value)) -> Self::Item,
+        std::slice::Iter<'a, (PyString, Value)>,
+        fn(&'a (PyString, Value)) -> Self::Item,
     >;
     fn into_iter(self) -> Self::IntoIter {
         self.0.iter().map(|(k, v)| (k, v))
@@ -71,29 +75,13 @@ impl Value {
             J::Null => Self::Null,
             J::Bool(b) => Self::Bool(*b),
             J::Num(n) => Self::Number(Number(n.clone())),
-            J::Str(s) => Self::String(s.clone()),
+            J::Str(s) => Self::String(s.clone().into()),
             J::Arr(a) => Self::Array(a.iter().map(Self::from_codec).collect()),
             J::Obj(o) => Self::Object(Object(
                 o.iter()
-                    .map(|(k, v)| (k.clone(), Self::from_codec(v)))
+                    .map(|(k, v)| (k.clone().into(), Self::from_codec(v)))
                     .collect(),
             )),
-        }
-    }
-    fn codec(&self) -> J {
-        match self {
-            Self::Null => J::Null,
-            Self::Bool(b) => J::Bool(*b),
-            Self::Number(n) => J::Num(n.0.clone()),
-            Self::String(s) => J::Str(s.clone()),
-            Self::Array(a) => J::Arr(a.iter().map(Self::codec).collect()),
-            Self::Object(o) => {
-                let mut out = codec::parse_ordered("{}").expect("empty object");
-                for (k, v) in o {
-                    out.put(k, v.codec());
-                }
-                out
-            }
         }
     }
     pub fn get(&self, k: &str) -> Option<&Self> {
@@ -160,27 +148,81 @@ impl Value {
     pub fn is_array(&self) -> bool {
         matches!(self, Self::Array(_))
     }
+    pub fn has_lone(&self) -> bool {
+        match self {
+            Self::String(s) => s.has_lone(),
+            Self::Array(a) => a.iter().any(Self::has_lone),
+            Self::Object(o) => o.iter().any(|(k, v)| k.has_lone() || v.has_lone()),
+            _ => false,
+        }
+    }
+    pub fn as_pystr(&self) -> Option<&PyString> {
+        if let Self::String(s) = self {
+            Some(s)
+        } else {
+            None
+        }
+    }
     pub fn encode(&self) -> String {
-        self.codec().encode()
+        self.render(false, None, 0)
+    }
+    pub fn pretty(&self, ascii: bool) -> String {
+        self.render(ascii, Some(1), 0)
+    }
+    fn render(&self, ascii: bool, indent: Option<usize>, depth: usize) -> String {
+        let gap = if indent.is_some() { " " } else { "" };
+        let (open, close, items) = match self {
+            Self::Null => return "null".into(),
+            Self::Bool(b) => return b.to_string(),
+            Self::Number(n) => return n.to_string(),
+            Self::String(s) => return s.quote(ascii),
+            Self::Array(a) => (
+                "[",
+                "]",
+                a.iter()
+                    .map(|v| v.render(ascii, indent, depth + 1))
+                    .collect::<Vec<_>>(),
+            ),
+            Self::Object(o) => (
+                "{",
+                "}",
+                o.iter()
+                    .map(|(k, v)| {
+                        format!(
+                            "{}:{gap}{}",
+                            k.quote(ascii),
+                            v.render(ascii, indent, depth + 1)
+                        )
+                    })
+                    .collect(),
+            ),
+        };
+        if items.is_empty() {
+            return format!("{open}{close}");
+        }
+        if let Some(width) = indent {
+            let pad = " ".repeat(width * (depth + 1));
+            format!(
+                "{open}\n{pad}{}\n{}{close}",
+                items.join(&format!(",\n{pad}")),
+                " ".repeat(width * depth)
+            )
+        } else {
+            format!("{open}{}{close}", items.join(","))
+        }
     }
 }
 pub fn from_str(s: &str) -> Result<Value, String> {
-    match codec::parse_ordered(s) {
-        Ok(value) => Ok(Value::from_codec(&value)),
-        // The shared parser is stricter about containers than the reference.
-        // Keep its scalar decoder, while preserving last-value duplicate keys
-        // in their first position and the command's former 127-container bound.
-        Err(error) if error == "duplicate key" || error == "nesting limit" => {
-            let mut parser = Containers { text: s, pos: 0 };
-            let value = parser.value(0)?;
-            parser.ws();
-            if parser.pos != s.len() {
-                return Err("trailing bytes".into());
-            }
-            Ok(value)
-        }
-        Err(error) => Err(error),
+    if let Ok(value) = codec::parse_ordered(s) {
+        return Ok(Value::from_codec(&value));
     }
+    let mut parser = Containers { text: s, pos: 0 };
+    let value = parser.value(0)?;
+    parser.ws();
+    if parser.pos != s.len() {
+        return Err("trailing bytes".into());
+    }
+    Ok(value)
 }
 
 struct Containers<'a> {
@@ -213,7 +255,7 @@ impl Containers<'_> {
                 }
                 self.pos += 1;
             } else if b == b'"' {
-                return codec::parse(&self.text[start..self.pos]).map(|v| Value::from_codec(&v));
+                return PyString::decode(&self.text[start..self.pos]).map(Value::String);
             }
         }
         Err("unterminated string".into())
@@ -242,7 +284,9 @@ impl Containers<'_> {
                 loop {
                     if open == b'{' {
                         self.ws();
-                        let key = self.string()?.as_str().unwrap().to_owned();
+                        let Value::String(key) = self.string()? else {
+                            unreachable!()
+                        };
                         self.ws();
                         if self.peek() != Some(b':') {
                             return Err("object colon".into());
@@ -318,12 +362,12 @@ impl Index<usize> for Value {
 }
 impl PartialEq<&str> for Value {
     fn eq(&self, s: &&str) -> bool {
-        self.as_str() == Some(*s)
+        self.as_pystr().is_some_and(|v| v == *s)
     }
 }
 impl PartialEq<str> for Value {
     fn eq(&self, s: &str) -> bool {
-        self.as_str() == Some(s)
+        self.as_pystr().is_some_and(|v| v == s)
     }
 }
 impl PartialEq<bool> for Value {
@@ -337,7 +381,7 @@ impl PartialEq<bool> for &Value {
     }
 }
 
-/// Construction only; input decoding always goes through the Codec.
+/// Construction only; decoding preserves exact numbers and Python string units.
 pub trait ToValue {
     fn to_value(&self) -> Value;
 }
@@ -361,12 +405,12 @@ impl ToValue for str {
 }
 impl ToValue for String {
     fn to_value(&self) -> Value {
-        Value::String(self.clone())
+        Value::String(self.clone().into())
     }
 }
 impl ToValue for Cow<'_, str> {
     fn to_value(&self) -> Value {
-        Value::String(self.to_string())
+        Value::String(self.to_string().into())
     }
 }
 impl ToValue for bool {
@@ -446,7 +490,7 @@ mod tests {
     fn container_fallback_keeps_scalar_and_syntax_validation() {
         for input in [
             r#"{"x":1,"x":2,"bad":01}"#,
-            r#"{"x":1,"x":2,"bad":"\ud800"}"#,
+            r#"{"x":1,"x":2,"bad":"\uZZZZ"}"#,
             r#"{"x":1,"x":2,}"#,
             r#"{"x":1,"x":2,"bad":[1,]}"#,
         ] {
@@ -457,5 +501,33 @@ mod tests {
             from_str(input).unwrap().encode(),
             r#"{"z":-9223372036854775809,"a":{"$serde_json::private::Number":"not-a-number"}}"#
         );
+    }
+}
+
+impl ToValue for PyString {
+    fn to_value(&self) -> Value {
+        Value::String(self.clone())
+    }
+}
+
+#[cfg(test)]
+mod surrogate_tests {
+    use super::*;
+    #[test]
+    fn string_units_keys_pairing_and_replacement_scalar_are_distinct() {
+        let input = r#"{"\ud800":"\udfff","\ufffd":"real","\ud800":"last","pair":"\ud83d\ude00","high":"\ud800x","low":"\udfff"}"#;
+        let value = from_str(input).unwrap();
+        assert_eq!(value.as_object().unwrap().iter().count(), 5);
+        assert_eq!(value["\u{fffd}"], "real");
+        assert_eq!(value["pair"], "😀");
+        assert_ne!(value["low"], "\u{fffd}");
+        assert_eq!(
+            value.encode(),
+            "{\"\\ud800\":\"last\",\"�\":\"real\",\"pair\":\"😀\",\"high\":\"\\ud800x\",\"low\":\"\\udfff\"}"
+        );
+        let ascii = value.pretty(true);
+        assert!(ascii.contains(r"\ud83d\ude00"));
+        assert!(ascii.contains(r"\ufffd"));
+        assert_eq!(from_str(&ascii).unwrap(), value);
     }
 }

@@ -48,9 +48,16 @@ fn run() -> Result<(), String> {
     let index = index.ok_or("select --index or ROUTE_INDEX")?;
     let r = artifact_route::route(&typ, layer.as_deref(), &index, reference)?;
     let output = if json {
-        r.encode()
+        if r.has_lone() {
+            return Err("UnicodeEncodeError: utf-8 cannot encode isolated surrogate".into());
+        }
+        r.pretty(false)
     } else {
-        artifact_route::text(&r)
+        let text = artifact_route::text(&r);
+        if text.has_lone() {
+            return Err("UnicodeEncodeError: utf-8 cannot encode isolated surrogate".into());
+        }
+        text.to_string()
     };
     let output = format!("{output}\n");
     #[cfg(windows)]
@@ -65,6 +72,10 @@ fn run() -> Result<(), String> {
 fn main() {
     if let Err(e) = run() {
         eprintln!("route: {e}");
-        std::process::exit(2)
+        std::process::exit(if e.starts_with("UnicodeEncodeError:") {
+            1
+        } else {
+            2
+        })
     }
 }
