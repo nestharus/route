@@ -279,6 +279,9 @@ pub fn route_points(
         };
         let mut out_rows = Vec::new();
         for r in rows {
+            if !r.is_null() && r.as_object().is_none() {
+                return Err("hand-off must be object".into());
+            }
             let mut row = r.clone();
             row["select"] = if truth(&r["observers"]) {
                 default(&r, "select", json!("all"))
