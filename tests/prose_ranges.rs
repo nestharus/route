@@ -188,9 +188,33 @@ fn expansion_budget_resets_for_each_row() {
     );
     let rows = prose(&path).unwrap();
     assert_eq!(rows.len(), 2);
-    for result in rows {
+    for (result, (interim, prefix)) in rows.into_iter().zip([("first", "F"), ("second", "G")]) {
+        assert_eq!(
+            result
+                .get("interim")
+                .and_then(V::as_str)
+                .expect("row interim must be a string"),
+            interim
+        );
+        let actual = result
+            .get("observers")
+            .expect("row must contain observers")
+            .as_array()
+            .expect("row observers must be an array")
+            .iter()
+            .map(|id| {
+                id.as_str()
+                    .expect("observer ID must be a string")
+                    .to_owned()
+            })
+            .collect::<Vec<_>>();
+        let expected = (1..=1000)
+            .map(|n| format!("r/{prefix}{n}"))
+            .collect::<Vec<_>>();
+        assert_eq!(actual, expected);
         assert_eq!(ids(&result).len(), 1000);
         assert!(notes(&result).is_empty());
+        assert!(result.get("range_limits").is_none());
     }
 }
 #[test]
@@ -216,15 +240,37 @@ fn unicode_decimal_endpoints_expand_without_silent_refusal() {
 #[test]
 fn arbitrarily_large_endpoints_have_bounded_expansion_and_exact_counts() {
     let a = "18446744073709551616";
-    let b = "18446744073709551617";
-    assert_eq!(
-        ids(&row(&format!("`r/F{a}` to `F{b}`"))),
-        [format!("r/F{a}"), format!("r/F{b}")]
-    );
-    assert_eq!(
-        ids(&row(&format!("`r/F{b}` to `F{a}`"))),
-        [format!("r/F{b}"), format!("r/F{a}")]
-    );
+    let b = "18446744073709551618";
+    for (range, expected) in [
+        (
+            format!("`r/F{a}` to `F{b}`"),
+            [
+                "r/F18446744073709551616",
+                "r/F18446744073709551617",
+                "r/F18446744073709551618",
+            ],
+        ),
+        (
+            format!("`r/F{b}` to `F{a}`"),
+            [
+                "r/F18446744073709551618",
+                "r/F18446744073709551617",
+                "r/F18446744073709551616",
+            ],
+        ),
+    ] {
+        let result = row(&range);
+        let actual = result
+            .get("observers")
+            .expect("short range must contain observers")
+            .as_array()
+            .expect("short range observers must be an array")
+            .iter()
+            .map(|id| id.as_str().expect("observer ID must be a string"))
+            .collect::<Vec<_>>();
+        assert_eq!(actual, expected);
+        assert!(result.get("range_limits").is_none());
+    }
     let range = format!("`r/F0` to `F{a}`");
     let result = row(&range);
     assert_eq!(ids(&result), ["r/F0".to_owned(), format!("r/F{a}")]);
