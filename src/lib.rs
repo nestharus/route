@@ -336,6 +336,12 @@ pub fn route_points(
 ) -> Result<V> {
     let index_os = index.to_os();
     let input = load(Path::new(&index_os))?;
+    if input.as_object().is_none() {
+        return Err("index must be object".into());
+    }
+    if !input["manifests"].is_array() {
+        return Err("index manifests must be array".into());
+    }
     let absolute = std::path::absolute(&index_os).map_err(|e| e.to_string())?;
     let base = absolute.parent().ok_or("index parent missing")?;
     let mut families: Vec<(PyString, V)> = Vec::new();
@@ -387,6 +393,9 @@ pub fn route_points(
             clean(&mp.parent().ok_or("manifest parent missing")?.join(root))
         };
         for mut f in arr(&manifest["families"]) {
+            if f.as_object().is_none() {
+                return Err("family must be object".into());
+            }
             let key = PyString::format("{}/{}", &[repo.clone(), string(&f["id"])]);
             f["_path"] = json!(slash(&resolve(
                 &root,

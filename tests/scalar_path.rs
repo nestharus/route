@@ -16,7 +16,13 @@ fn sixty_four_scalar_path_does_not_panic() {
     .unwrap();
     let binary =
         std::env::var_os("ROUTE_TEST_BINARY").unwrap_or_else(|| env!("CARGO_BIN_EXE_route").into());
-    let r = Command::new(binary)
+    let mut cmd = Command::new(binary);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let r = cmd
         .arg("image")
         .arg("--index")
         .arg(root.join("index.json"))

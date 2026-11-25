@@ -14,6 +14,9 @@ fn run() -> Result<(), String> {
             .unwrap_or((arg.clone(), None));
         match flag.as_str().unwrap_or("") {
             "--help" | "-h" => {
+                if inline.is_some() {
+                    return Err(format!("flag does not take a value: {}", arg.quote(true)));
+                }
                 println!(
                     "route TYPE [--index INDEX | ROUTE_INDEX] [--layer LAYER] [--include-reference] [--json]"
                 );
@@ -33,8 +36,18 @@ fn run() -> Result<(), String> {
                         .ok_or("--layer requires a value")?,
                 )
             }
-            "--include-reference" => reference = true,
-            "--json" => json = true,
+            "--include-reference" => {
+                if inline.is_some() {
+                    return Err(format!("flag does not take a value: {}", arg.quote(true)));
+                }
+                reference = true;
+            }
+            "--json" => {
+                if inline.is_some() {
+                    return Err(format!("flag does not take a value: {}", arg.quote(true)));
+                }
+                json = true;
+            }
             _ if !arg.starts_scalar("-") && typ.is_none() => typ = Some(arg),
             _ => return Err(format!("unrecognized argument: {}", arg.quote(true))),
         }
@@ -71,7 +84,7 @@ fn run() -> Result<(), String> {
     };
     let output = format!("{output}\n");
     #[cfg(windows)]
-    let output = output.replace('\n', "\r\n");
+    let output = output.replace("\r\n", "\n").replace('\n', "\r\n");
     use std::io::Write;
     std::io::stdout()
         .lock()
