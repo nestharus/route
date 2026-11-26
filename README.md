@@ -69,7 +69,10 @@ cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 ```
 
-The executable is `target/release/route` (with `.exe` on Windows). Source behavior
-is derived from machine-tools' `route.py` at revision
-`29a234c3c5da37341c51cfff030b910055091924`. This repository does not switch or
-install an existing launcher.
+This repository is the canonical owner of the `artifact-route` (`route`)
+implementation and routing contract. Machine launcher wrappers in
+`machine-tools` invoke an installed `route` executable and do not define an
+independent implementation; this repository builds the binary at
+`target/release/route` (with `.exe` on Windows) and does not switch or install
+an existing launcher itself. Source behavior is derived from `machine-tools`'s
+historical `route.py` at revision `29a234c3c5da37341c51cfff030b910055091924`.
