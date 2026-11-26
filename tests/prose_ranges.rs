@@ -308,7 +308,7 @@ fn prose_range_limits_are_retained_in_rows_and_aggregated_once() {
     );
     assert_eq!(
         notes(&result["assemblers"][0]["hand_offs"][0]),
-        [expected.clone()]
+        std::slice::from_ref(&expected)
     );
     assert_eq!(
         strings(&result["limits"]),

@@ -50,7 +50,7 @@ dependencies = [
 [[package]]
 name = "harness-capabilities"
 version = "0.2.0"
-source = "git+https://github.com/nestharus/harness-capabilities.git?rev=2731c07d262a96c4341271ce3fdae5130e11bc84#2731c07d262a96c4341271ce3fdae5130e11bc84"
+source = "git+https://github.com/nestharus/harness-capabilities.git?rev=d3d7ae0b37850a43ff635e35a9d7948f45aaa22d#d3d7ae0b37850a43ff635e35a9d7948f45aaa22d"
 
 [[package]]
 name = "itoa"

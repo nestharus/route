@@ -5,11 +5,14 @@ pub mod value;
 use std::{
     collections::BTreeSet,
     fs,
+    io::Read,
     path::{Component, Path, PathBuf},
+    sync::OnceLock,
 };
 use value::{PyString, Value as V};
 
 pub type Result<T> = std::result::Result<T, String>;
+pub const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
 pub fn matches(t: &str, q: &str) -> bool {
     t == "*"
         || q == "*"
@@ -41,8 +44,40 @@ fn arr(v: &V) -> Vec<V> {
 fn default(v: &V, k: &str, d: V) -> V {
     v.get(k).cloned().unwrap_or(d)
 }
-fn rx(s: &str) -> Regex {
-    Regex::new(s).expect("constant pattern")
+fn heading_rx() -> &'static Regex {
+    static RX: OnceLock<Regex> = OnceLock::new();
+    RX.get_or_init(|| Regex::new(r"(?m)^#+\s*\d*\.?\s*Hand-offs.*?$").expect("constant pattern"))
+}
+fn next_heading_rx() -> &'static Regex {
+    static RX: OnceLock<Regex> = OnceLock::new();
+    RX.get_or_init(|| Regex::new(r"^#+\s").expect("constant pattern"))
+}
+fn line_suffix_rx() -> &'static python_codepoints::regex::Regex {
+    static RX: OnceLock<python_codepoints::regex::Regex> = OnceLock::new();
+    RX.get_or_init(|| python_codepoints::regex::Regex::new(r":\d+$").expect("constant pattern"))
+}
+fn range_rx() -> &'static python_codepoints::regex::Regex {
+    static RX: OnceLock<python_codepoints::regex::Regex> = OnceLock::new();
+    RX.get_or_init(|| {
+        python_codepoints::regex::Regex::new(
+            r"`([\w.-]+)/([A-Za-z.]*?)(\d+)`\s*(?:to|through|-|–)\s*`(?:([\w.-]+)/)?\2(\d+)`",
+        )
+        .expect("constant pattern")
+    })
+}
+fn token_rx() -> &'static python_codepoints::regex::Regex {
+    static RX: OnceLock<python_codepoints::regex::Regex> = OnceLock::new();
+    RX.get_or_init(|| python_codepoints::regex::Regex::new(r"`([^`]+)`").expect("constant pattern"))
+}
+fn id_rx() -> &'static python_codepoints::regex::Regex {
+    static RX: OnceLock<python_codepoints::regex::Regex> = OnceLock::new();
+    RX.get_or_init(|| {
+        python_codepoints::regex::Regex::new(r"^[\w.-]+/[\w.-]+$").expect("constant pattern")
+    })
+}
+fn digit_rx() -> &'static python_codepoints::regex::Regex {
+    static RX: OnceLock<python_codepoints::regex::Regex> = OnceLock::new();
+    RX.get_or_init(|| python_codepoints::regex::Regex::new(r"^\d$").expect("constant pattern"))
 }
 fn clean(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
@@ -58,23 +93,60 @@ fn clean(path: &Path) -> PathBuf {
     out
 }
 fn resolve(root: &Path, rel: &PyString) -> Result<PathBuf> {
+    if rel.points().contains(&0) {
+        return Err("family path contains embedded NUL".into());
+    }
     let end = rel.find('#').unwrap_or(rel.len());
-    let suffix = python_codepoints::regex::Regex::new(r":\d+$")?;
-    let end = suffix.find(&rel.slice(0..end))?.map_or(end, |m| m.start);
+    let end = line_suffix_rx()
+        .find(&rel.slice(0..end))?
+        .map_or(end, |m| m.start);
     let rel = rel.slice(0..end).to_os();
-    Ok(if rel.is_empty() {
-        root.to_owned()
-    } else if Path::new(&rel).is_absolute() {
-        PathBuf::from(&rel)
-    } else {
-        clean(&root.join(&rel))
-    })
+    if rel.is_empty() {
+        return Ok(root.to_owned());
+    }
+    let rel_path = Path::new(&rel);
+    if rel_path.is_absolute() {
+        return Err("family path must be relative to manifest root".into());
+    }
+    let mut segments = Vec::new();
+    for part in rel_path.components() {
+        match part {
+            Component::CurDir => {}
+            Component::Normal(seg) => segments.push(seg),
+            Component::ParentDir => {
+                if segments.pop().is_none() {
+                    return Err("family path escapes manifest root".into());
+                }
+            }
+            Component::Prefix(_) | Component::RootDir => {
+                return Err("family path must be relative to manifest root".into());
+            }
+        }
+    }
+    let mut out = clean(root);
+    for seg in segments {
+        out.push(seg);
+    }
+    Ok(out)
 }
 fn slash(p: &Path) -> PyString {
     PyString::from_os(p.as_os_str()).slashes()
 }
+fn read_bounded(p: &Path) -> std::io::Result<Vec<u8>> {
+    let file = fs::File::open(p)?;
+    let mut bytes = Vec::new();
+    file.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_FILE_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("file exceeds {MAX_FILE_BYTES} bytes"),
+        ));
+    }
+    Ok(bytes)
+}
 fn load(p: &Path) -> Result<V> {
-    value::from_slice(&fs::read(p).map_err(|e| e.to_string())?).map_err(|e| e.to_string())
+    let bytes = read_bounded(p).map_err(|e| e.to_string())?;
+    value::from_slice(&bytes).map_err(|e| e.to_string())
 }
 fn brief(key: &PyString, f: &V) -> V {
     json!({"id":key,"name":default(f,"name",json!("")),"kind":default(f,"kind",json!("observer")),"layer":f["layer"],"status":default(f,"status",json!("active")),"artifact_types":default(f,"artifact_types",json!([])),"path":f["_path"],"calibration":f["calibration"]["status"]})
@@ -174,31 +246,39 @@ impl ProseNumber {
 
 /// Read the existing prose API; the routing entry also preserves checked-regex errors.
 pub fn prose(path: &Path) -> Option<Vec<V>> {
-    read_prose(path).ok().flatten()
+    read_prose(path, None).ok().flatten()
 }
-fn read_prose(path: &Path) -> Result<Option<Vec<V>>> {
-    match fs::read_to_string(path) {
+fn read_prose(path: &Path, root: Option<&Path>) -> Result<Option<Vec<V>>> {
+    if let Some(root) = root
+        && let Ok(canon_path) = fs::canonicalize(path)
+    {
+        let canon_root = fs::canonicalize(root).map_err(|e| e.to_string())?;
+        if !canon_path.starts_with(&canon_root) {
+            return Err("family path escapes manifest root via symlink".into());
+        }
+    }
+    let bytes = match read_bounded(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => return Err(e.to_string()),
+        Err(_) => return Ok(None),
+    };
+    match String::from_utf8(bytes) {
         Ok(text) => prose_rows(&text),
         Err(_) => Ok(None),
     }
 }
 fn prose_rows(text: &str) -> Result<Option<Vec<V>>> {
-    let Some(heading) = rx(r"(?m)^#+\s*\d*\.?\s*Hand-offs.*?$")
-        .find(text)
-        .map_err(|e| e.to_string())?
-    else {
+    let Some(heading) = heading_rx().find(text).map_err(|e| e.to_string())? else {
         return Ok(None);
     };
     let mut rows = Vec::new();
     let mut header = false;
-    let range = python_codepoints::regex::Regex::new(
-        r"`([\w.-]+)/([A-Za-z.]*?)(\d+)`\s*(?:to|through|-|–)\s*`(?:([\w.-]+)/)?\2(\d+)`",
-    )?;
-    let token = python_codepoints::regex::Regex::new(r"`([^`]+)`")?;
-    let id = python_codepoints::regex::Regex::new(r"^[\w.-]+/[\w.-]+$")?;
-    let digit = python_codepoints::regex::Regex::new(r"^\d$")?;
+    let range = range_rx();
+    let token = token_rx();
+    let id = id_rx();
+    let digit = digit_rx();
     for line in text[heading.end()..].lines() {
-        if rx(r"^#+\s").is_match(line).map_err(|e| e.to_string())? {
+        if next_heading_rx().is_match(line).map_err(|e| e.to_string())? {
             break;
         }
         if !line.trim().starts_with('|') {
@@ -235,8 +315,8 @@ fn prose_rows(text: &str) -> Result<Option<Vec<V>>> {
             let a = group(3).ok_or("prose range start missing")?;
             let end_repo = group(4).unwrap_or_else(|| repo.clone());
             let b = group(5).ok_or("prose range end missing")?;
-            let start = ProseNumber::read(&a, &digit)?;
-            let stop = ProseNumber::read(&b, &digit)?;
+            let start = ProseNumber::read(&a, digit)?;
+            let stop = ProseNumber::read(&b, digit)?;
             let count = start.count_to(&stop);
             let bounded = count.within(remaining);
             let padded =
@@ -344,7 +424,7 @@ pub fn route_points(
     }
     let absolute = std::path::absolute(&index_os).map_err(|e| e.to_string())?;
     let base = absolute.parent().ok_or("index parent missing")?;
-    let mut families: Vec<(PyString, V)> = Vec::new();
+    let mut families: Vec<(PyString, PathBuf, V)> = Vec::new();
     let mut limits = Vec::<PyString>::new();
     for entry in arr(&input["manifests"]) {
         let path = entry["path"]
@@ -401,10 +481,11 @@ pub fn route_points(
                 &root,
                 f["path"].as_pystr().unwrap_or(&PyString::default())
             )?));
-            if let Some((_, old)) = families.iter_mut().find(|(k, _)| k == &key) {
+            if let Some((_, old_root, old)) = families.iter_mut().find(|(k, _, _)| k == &key) {
+                *old_root = root.clone();
                 *old = f
             } else {
-                families.push((key, f))
+                families.push((key, root.clone(), f))
             }
         }
     }
@@ -423,7 +504,7 @@ pub fn route_points(
     let drawn = |kind: &str| {
         families
             .iter()
-            .filter(|(_, f)| {
+            .filter(|(_, _, f)| {
                 default(f, "kind", json!("observer")) == kind
                     && usable(f)
                     && layer.is_none_or(|l| f["layer"] == l)
@@ -433,18 +514,21 @@ pub fn route_points(
     };
     let mut assemblers = Vec::new();
     let mut observers: Vec<(PyString, V, BTreeSet<PyString>)> = Vec::new();
-    for (key, f) in families
+    for (key, fam_root, f) in families
         .iter()
-        .filter(|(_, f)| f["kind"] == "assembler" && usable(f) && matching(f))
+        .filter(|(_, _, f)| f["kind"] == "assembler" && usable(f) && matching(f))
     {
         let (rows, source) = if f["hand_offs"].is_null() {
             (
-                read_prose(Path::new(
-                    &f["_path"]
-                        .as_pystr()
-                        .unwrap_or(&PyString::default())
-                        .to_os(),
-                ))?
+                read_prose(
+                    Path::new(
+                        &f["_path"]
+                            .as_pystr()
+                            .unwrap_or(&PyString::default())
+                            .to_os(),
+                    ),
+                    Some(fam_root),
+                )?
                 .unwrap_or_else(|| {
                     limits.push(PyString::format(
                         "{}: no hand_offs field and no readable section 6 table in {}",
@@ -487,7 +571,7 @@ pub fn route_points(
             for oid in arr(&r["observers"]) {
                 row["observers"].as_array_mut().unwrap().push(oid.clone());
                 let oid = oid.as_pystr().ok_or("observer id must be string")?;
-                let Some((_, o)) = families.iter().find(|(k, _)| k == oid) else {
+                let Some((_, _, o)) = families.iter().find(|(k, _, _)| k == oid) else {
                     limits.push(PyString::format(
                         "{}: hand-off '{}' names {}, which is not in the index",
                         &[key.clone(), string(&r["interim"]), oid.clone()],
@@ -529,7 +613,7 @@ pub fn route_points(
     let obs: Vec<V> = if assemblers.is_empty() {
         drawn("observer")
             .iter()
-            .map(|(k, f)| {
+            .map(|(k, _, f)| {
                 let mut b = brief(k, f);
                 b["packet_builder"] = f["assembler"].clone();
                 b["named_by"] = json!([]);
@@ -546,10 +630,10 @@ pub fn route_points(
             })
             .collect()
     };
-    let producers: Vec<_> = drawn("producer").iter().map(|(k, f)| brief(k, f)).collect();
+    let producers: Vec<_> = drawn("producer").iter().map(|(k, _, f)| brief(k, f)).collect();
     let packets: Vec<_> = drawn("packet-builder")
         .iter()
-        .map(|(k, f)| {
+        .map(|(k, _, f)| {
             let mut b = brief(k, f);
             b["runs"] = f["assembler"].clone();
             b
