@@ -1,0 +1,63 @@
+{
+  "schema_version": 1,
+  "domain_vocabulary": [
+    "artifact_route",
+    "manifest",
+    "assembler",
+    "observer",
+    "producer",
+    "packet_builder",
+    "handoff",
+    "codepoints",
+    "surrogate"
+  ],
+  "cohesive_data_globs": [],
+  "flat_dispatcher_globs": [],
+  "test_globs": [
+    "tests/**"
+  ],
+  "ignore_globs": [],
+  "layers": [
+    {
+      "name": "cli",
+      "globs": ["src/main.rs", "examples/**"]
+    },
+    {
+      "name": "router",
+      "globs": ["src/lib.rs"]
+    },
+    {
+      "name": "value",
+      "globs": ["src/value.rs"]
+    },
+    {
+      "name": "primitives",
+      "globs": ["src/pystring.rs"]
+    }
+  ],
+  "allowed_edges": [
+    { "from": "cli", "to": "router" },
+    { "from": "cli", "to": "value" },
+    { "from": "cli", "to": "primitives" },
+    { "from": "router", "to": "value" },
+    { "from": "router", "to": "primitives" },
+    { "from": "value", "to": "primitives" }
+  ],
+  "forbidden_bypasses": [
+    { "from": "primitives", "to": "cli" },
+    { "from": "primitives", "to": "router" },
+    { "from": "primitives", "to": "value" },
+    { "from": "value", "to": "cli" },
+    { "from": "value", "to": "router" },
+    { "from": "router", "to": "cli" }
+  ],
+  "budgets": {
+    "max_hotspot_score": 305.0,
+    "max_prod_fn_loc": 245,
+    "max_blanket_suppressions": 0,
+    "max_scc_count": 0,
+    "max_bypass_count": 0,
+    "max_smeared_write_count": 0,
+    "max_phantom_coupling_count": 2
+  }
+}
