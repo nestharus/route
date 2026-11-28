@@ -100,11 +100,26 @@ fn resolve(root: &Path, rel: &PyString) -> Result<PathBuf> {
     let end = line_suffix_rx()
         .find(&rel.slice(0..end))?
         .map_or(end, |m| m.start);
-    let rel = rel.slice(0..end).to_os();
-    if rel.is_empty() {
+    let sliced = rel.slice(0..end);
+    let pts = sliced.points();
+    if pts.is_empty() {
         return Ok(root.to_owned());
     }
-    let rel_path = Path::new(&rel);
+    // Enforce platform-independent containment on both Windows and Unix/Linux:
+    // reject leading `/` or `\`, and reject ASCII drive prefixes (`X:...`) even on POSIX
+    // where `std::path::Path` treats `\` and `X:` as ordinary filename bytes.
+    if pts[0] == u32::from(b'/') || pts[0] == u32::from(b'\\') {
+        return Err("family path must be relative to manifest root".into());
+    }
+    if pts.len() >= 2
+        && u8::try_from(pts[0]).is_ok_and(|b| b.is_ascii_alphabetic())
+        && pts[1] == u32::from(b':')
+    {
+        return Err("family path must be relative to manifest root".into());
+    }
+    let normalized = sliced.slashes();
+    let rel_os = normalized.to_os();
+    let rel_path = Path::new(&rel_os);
     if rel_path.is_absolute() {
         return Err("family path must be relative to manifest root".into());
     }

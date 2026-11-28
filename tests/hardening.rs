@@ -55,6 +55,7 @@ fn resolve_rejects_parent_traversal_and_absolute_paths() {
     let bad_paths = [
         "../secret.md",
         "sub/../../secret.md",
+        r"sub\..\..\secret.md",
         "../secret.md:42#hand-offs",
         "sub/embedded\0nul.md",
         "/etc/passwd",
