@@ -293,7 +293,10 @@ fn prose_rows(text: &str) -> Result<Option<Vec<V>>> {
     let id = id_rx();
     let digit = digit_rx();
     for line in text[heading.end()..].lines() {
-        if next_heading_rx().is_match(line).map_err(|e| e.to_string())? {
+        if next_heading_rx()
+            .is_match(line)
+            .map_err(|e| e.to_string())?
+        {
             break;
         }
         if !line.trim().starts_with('|') {
@@ -471,6 +474,13 @@ pub fn route_points(
                 continue;
             }
         };
+        let Some(entries) = manifest["families"].as_array() else {
+            limits.push(PyString::format(
+                "manifest families must be an array: {}",
+                &[PyString::from_os(mp.as_os_str())],
+            ));
+            continue;
+        };
         let repo = string(&default(
             &manifest,
             "repo",
@@ -487,7 +497,7 @@ pub fn route_points(
         } else {
             clean(&mp.parent().ok_or("manifest parent missing")?.join(root))
         };
-        for mut f in arr(&manifest["families"]) {
+        for mut f in entries.iter().cloned() {
             if f.as_object().is_none() {
                 return Err("family must be object".into());
             }
@@ -554,7 +564,10 @@ pub fn route_points(
                 "prose table",
             )
         } else {
-            (arr(&f["hand_offs"]), "declared")
+            let rows = f["hand_offs"]
+                .as_array()
+                .ok_or("hand_offs must be an array")?;
+            (rows.clone(), "declared")
         };
         let mut out_rows = Vec::new();
         for r in rows {
@@ -583,6 +596,9 @@ pub fn route_points(
                     &[key.clone(), string(&r["interim"])],
                 ))
             }
+            if !r["observers"].is_null() && !r["observers"].is_array() {
+                return Err("hand-off observers must be an array".into());
+            }
             for oid in arr(&r["observers"]) {
                 row["observers"].as_array_mut().unwrap().push(oid.clone());
                 let oid = oid.as_pystr().ok_or("observer id must be string")?;
@@ -593,6 +609,13 @@ pub fn route_points(
                     ));
                     continue;
                 };
+                if default(o, "kind", json!("observer")) != "observer" {
+                    limits.push(PyString::format(
+                        "{}: hand-off '{}' names {}, whose kind is not observer",
+                        &[key.clone(), string(&r["interim"]), oid.clone()],
+                    ));
+                    continue;
+                }
                 if o["status"] == "reference" {
                     limits.push(PyString::format(
                         "{} is a reference family (a source copy kept for lineage), named by {}",
@@ -645,7 +668,10 @@ pub fn route_points(
             })
             .collect()
     };
-    let producers: Vec<_> = drawn("producer").iter().map(|(k, _, f)| brief(k, f)).collect();
+    let producers: Vec<_> = drawn("producer")
+        .iter()
+        .map(|(k, _, f)| brief(k, f))
+        .collect();
     let packets: Vec<_> = drawn("packet-builder")
         .iter()
         .map(|(k, _, f)| {
@@ -658,6 +684,44 @@ pub fn route_points(
         json!({"artifact_type":typ,"layer":layer,"index":index.clone().slashes(),"assemblers":assemblers,"observers":obs,"producers":producers,"packet_builders":packets,"limits":limits}),
     )
 }
+/// Read the selected route afresh and authorize only an active observer on a
+/// route with no manifest or hand-off limits.
+pub fn dispatch_observer(
+    typ: &PyString,
+    layer: Option<&str>,
+    index: &PyString,
+    observer_id: &PyString,
+) -> Result<V> {
+    let route = route_points(typ, layer, index, false)?;
+    let limits = route["limits"].as_array().expect("route emits limits");
+    if !limits.is_empty() {
+        let detail = limits
+            .iter()
+            .map(string)
+            .map(|s| s.to_string())
+            .collect::<Vec<_>>();
+        return Err(format!("incomplete route: {}", detail.join("; ")));
+    }
+    let observer = route["observers"]
+        .as_array()
+        .expect("route emits observers")
+        .iter()
+        .find(|row| {
+            row["id"].as_pystr() == Some(observer_id)
+                && row["kind"] == "observer"
+                && row["status"] == "active"
+        })
+        .ok_or("selected observer is not eligible")?;
+    Ok(json!({
+        "schema": "artifact-route/observer-dispatch/v1",
+        "completion": "complete",
+        "artifact_type": typ,
+        "layer": layer,
+        "index": route["index"],
+        "observer": observer,
+    }))
+}
+
 pub fn text(r: &V) -> PyString {
     let f = PyString::format;
     let mut out = vec![f(

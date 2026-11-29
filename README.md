@@ -17,6 +17,15 @@ hand-offs resolve observers in encounter order, preserving duplicate references
 and every non-null hand-off field. Layer filters apply to artifact draws, as in
 the reference, and do not filter an assembler's declared observers.
 
+Use `route TYPE --index INDEX.json --dispatch-observer REPO/ID` at a
+dispatch boundary. The command reads the manifests for that invocation and
+emits an `artifact-route/observer-dispatch/v1` JSON receipt with
+`completion: complete` only when the route has no limits and the selected
+family is an active observer. A refusal exits nonzero with empty stdout.
+Consumers should check both exit status and the receipt before sending work.
+The receipt resolves a recipient from the read manifests. Consumers still
+load the recipient's definition and perform the actual dispatch.
+
 Assemblers lacking declared hand-offs use their definition's Hand-offs Markdown
 table. Ranges expand before individual tokens, observer identifiers deduplicate
 within each prose row, and the result records that prose supplied the evidence.

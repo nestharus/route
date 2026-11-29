@@ -104,3 +104,87 @@ fn valid_object_handoffs_preserve_extensions_and_field_order() {
     );
     assert!(result["limits"].as_array().unwrap().is_empty());
 }
+
+#[test]
+fn dispatch_requires_complete_manifests_and_an_active_observer() {
+    let fixture = Fixture::new(r#"{"judge":"suite"}"#);
+    let manifest = fixture.0.join("manifest.json");
+    let write = |kind: &str, status: &str, named: &str| {
+        std::fs::write(
+            &manifest,
+            format!(
+                r#"{{"repo":"fixture","families":[
+                {{"id":"a","kind":"assembler","artifact_types":["image"],
+                  "hand_offs":[{{"interim":"draft","observers":["fixture/{named}"]}}]}},
+                {{"id":"candidate","kind":"{kind}","status":"{status}","path":"observer.md"}}
+            ]}}"#
+            ),
+        )
+        .unwrap();
+    };
+    let dispatch = |id: &str| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_route"));
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x0800_0000);
+        }
+        command
+            .args(["image", "--index"])
+            .arg(fixture.index())
+            .args(["--dispatch-observer", id])
+            .output()
+            .unwrap()
+    };
+    write("observer", "active", "candidate");
+    let output = dispatch("fixture/candidate");
+    assert!(output.status.success(), "{output:?}");
+    let receipt: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(receipt["schema"], "artifact-route/observer-dispatch/v1");
+    assert_eq!(receipt["completion"], "complete");
+    assert_eq!(receipt["observer"]["id"], "fixture/candidate");
+    assert_eq!(receipt["observer"]["kind"], "observer");
+
+    let refused = |id: &str, reason: &str| {
+        let output = dispatch(id);
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        assert!(output.stdout.is_empty());
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(reason),
+            "{output:?}"
+        );
+    };
+    refused("fixture/unknown", "selected observer is not eligible");
+    write("producer", "active", "candidate");
+    assert!(
+        fixture.route().unwrap()["observers"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    refused("fixture/candidate", "whose kind is not observer");
+    write("observer", "reference", "candidate");
+    refused("fixture/candidate", "reference family");
+    write("observer", "placeholder", "candidate");
+    refused("fixture/candidate", "selected observer is not eligible");
+    write("observer", "active", "missing");
+    refused("fixture/candidate", "which is not in the index");
+
+    write("observer", "active", "candidate");
+    std::fs::write(
+        fixture.index(),
+        r#"{"manifests":[{"path":"manifest.json"},{"path":"other.json"}]}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        fixture.route().unwrap()["observers"][0]["id"],
+        "fixture/candidate"
+    );
+    refused("fixture/candidate", "manifest not found");
+    std::fs::write(fixture.0.join("other.json"), "{").unwrap();
+    refused("fixture/candidate", "manifest unreadable");
+    std::fs::write(fixture.0.join("other.json"), "{}").unwrap();
+    refused("fixture/candidate", "manifest families must be an array");
+    std::fs::write(fixture.0.join("other.json"), r#"{"families":[]}"#).unwrap();
+    assert!(dispatch("fixture/candidate").status.success());
+}

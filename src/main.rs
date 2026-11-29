@@ -7,6 +7,7 @@ fn run() -> Result<(), String> {
     let mut index = env::var_os("ROUTE_INDEX").map(|s| PyString::from_os(&s));
     let mut reference = false;
     let mut json = false;
+    let mut dispatch = None;
     while let Some(arg) = args.next() {
         let (flag, inline) = arg
             .find('=')
@@ -18,7 +19,7 @@ fn run() -> Result<(), String> {
                     return Err(format!("flag does not take a value: {}", arg.quote(true)));
                 }
                 println!(
-                    "route TYPE [--index INDEX | ROUTE_INDEX] [--layer LAYER] [--include-reference] [--json]"
+                    "route TYPE [--index INDEX | ROUTE_INDEX] [--layer LAYER] [--include-reference] [--json | --dispatch-observer ID]"
                 );
                 return Ok(());
             }
@@ -28,6 +29,17 @@ fn run() -> Result<(), String> {
                         .or_else(|| args.next())
                         .ok_or("--index requires a value")?,
                 )
+            }
+            "--dispatch-observer" => {
+                if dispatch.is_some() {
+                    return Err("select exactly one dispatch observer".into());
+                }
+                dispatch = Some(
+                    inline
+                        .or_else(|| args.next())
+                        .filter(|id| !id.is_empty())
+                        .ok_or("--dispatch-observer requires an ID")?,
+                );
             }
             "--layer" => {
                 layer = Some(
@@ -64,13 +76,13 @@ fn run() -> Result<(), String> {
         return Err("invalid layer".into());
     }
     let index = index.ok_or("select --index or ROUTE_INDEX")?;
-    let r = artifact_route::route_points(
-        &typ,
-        layer.as_ref().and_then(PyString::as_str),
-        &index,
-        reference,
-    )?;
-    let output = if json {
+    let layer = layer.as_ref().and_then(PyString::as_str);
+    let r = if let Some(observer_id) = dispatch.as_ref() {
+        artifact_route::dispatch_observer(&typ, layer, &index, observer_id)?
+    } else {
+        artifact_route::route_points(&typ, layer, &index, reference)?
+    };
+    let output = if json || dispatch.is_some() {
         if r.has_lone() {
             return Err("UnicodeEncodeError: utf-8 cannot encode isolated surrogate".into());
         }
