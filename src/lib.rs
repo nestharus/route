@@ -432,6 +432,16 @@ pub fn route_points(
     index: &PyString,
     include_reference: bool,
 ) -> Result<V> {
+    route_points_from_index(typ, layer, index, include_reference, false)
+}
+
+fn route_points_from_index(
+    typ: &PyString,
+    layer: Option<&str>,
+    index: &PyString,
+    include_reference: bool,
+    require_unique_families: bool,
+) -> Result<V> {
     let index_os = index.to_os();
     let input = load(Path::new(&index_os))?;
     if input.as_object().is_none() {
@@ -514,6 +524,9 @@ pub fn route_points(
                 f["path"].as_pystr().unwrap_or(&PyString::default())
             )?));
             if let Some((_, old_root, old)) = families.iter_mut().find(|(k, _, _)| k == &key) {
+                if require_unique_families {
+                    return Err("manifest declares a duplicate family ID".into());
+                }
                 *old_root = root.clone();
                 *old = f
             } else {
@@ -692,14 +705,14 @@ pub fn route_points(
     )
 }
 /// Read the selected route afresh and authorize only an active observer on a
-/// route with no manifest or hand-off limits.
+/// route with unique family IDs and no manifest or hand-off limits.
 pub fn dispatch_observer(
     typ: &PyString,
     layer: Option<&str>,
     index: &PyString,
     observer_id: &PyString,
 ) -> Result<V> {
-    let route = route_points(typ, layer, index, false)?;
+    let route = route_points_from_index(typ, layer, index, false, true)?;
     let limits = route["limits"].as_array().expect("route emits limits");
     if !limits.is_empty() {
         let detail = limits

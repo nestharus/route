@@ -191,6 +191,21 @@ fn dispatch_requires_complete_manifests_and_an_active_observer() {
     )
     .unwrap();
     refused("fixture/candidate", "manifest family has no nonempty string ID");
-    std::fs::write(fixture.0.join("other.json"), r#"{"families":[]}"#).unwrap();
+    let other = fixture.0.join("other.json");
+    std::fs::write(
+        &other,
+        r#"{"repo":"fixture","families":[{"id":"candidate","kind":"observer","status":"active","path":"different.md"}]}"#,
+    )
+    .unwrap();
+    assert!(
+        fixture.route().unwrap()["observers"][0]["path"]
+            .as_pystr()
+            .unwrap()
+            .to_string()
+            .ends_with("different.md")
+    );
+    refused("fixture/candidate", "manifest declares a duplicate family ID");
+
+    std::fs::write(other, r#"{"families":[]}"#).unwrap();
     assert!(dispatch("fixture/candidate").status.success());
 }
