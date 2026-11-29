@@ -501,7 +501,14 @@ pub fn route_points(
             if f.as_object().is_none() {
                 return Err("family must be object".into());
             }
-            let key = PyString::format("{}/{}", &[repo.clone(), string(&f["id"])]);
+            let Some(id) = f["id"].as_pystr().filter(|id| !id.is_empty()) else {
+                limits.push(PyString::format(
+                    "manifest family has no nonempty string ID: {}",
+                    &[PyString::from_os(mp.as_os_str())],
+                ));
+                continue;
+            };
+            let key = PyString::format("{}/{}", &[repo.clone(), id.clone()]);
             f["_path"] = json!(slash(&resolve(
                 &root,
                 f["path"].as_pystr().unwrap_or(&PyString::default())

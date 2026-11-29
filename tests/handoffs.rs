@@ -185,6 +185,12 @@ fn dispatch_requires_complete_manifests_and_an_active_observer() {
     refused("fixture/candidate", "manifest unreadable");
     std::fs::write(fixture.0.join("other.json"), "{}").unwrap();
     refused("fixture/candidate", "manifest families must be an array");
+    std::fs::write(
+        fixture.0.join("other.json"),
+        r#"{"families":[{"kind":"observer","status":"active"}]}"#,
+    )
+    .unwrap();
+    refused("fixture/candidate", "manifest family has no nonempty string ID");
     std::fs::write(fixture.0.join("other.json"), r#"{"families":[]}"#).unwrap();
     assert!(dispatch("fixture/candidate").status.success());
 }
