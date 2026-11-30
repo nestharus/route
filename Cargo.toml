@@ -15,6 +15,14 @@ serde_json = "=1.0.149"
 harness-capabilities = { git = "https://github.com/nestharus/harness-capabilities.git", rev = "d3d7ae0b37850a43ff635e35a9d7948f45aaa22d" }
 fancy-regex = "=0.17.0"
 
+[profile.dev]
+debug = "line-tables-only"
+incremental = false
+
+[profile.test]
+debug = "line-tables-only"
+incremental = false
+
 [profile.release]
 strip = true
 

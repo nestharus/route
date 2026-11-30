@@ -1,10 +1,22 @@
 use artifact_route::pystring::PyString;
 use std::env;
-fn run() -> Result<(), String> {
-    let mut args = env::args_os().skip(1).map(|s| PyString::from_os(&s));
+use std::io::Write;
+
+struct RouteArgs {
+    typ: PyString,
+    layer: Option<PyString>,
+    index: PyString,
+    reference: bool,
+    json: bool,
+    dispatch: Option<PyString>,
+}
+
+fn parse_args(
+    mut args: impl Iterator<Item = PyString>,
+    mut index: Option<PyString>,
+) -> Result<Option<RouteArgs>, String> {
     let mut typ = None;
     let mut layer = None;
-    let mut index = env::var_os("ROUTE_INDEX").map(|s| PyString::from_os(&s));
     let mut reference = false;
     let mut json = false;
     let mut dispatch = None;
@@ -18,10 +30,7 @@ fn run() -> Result<(), String> {
                 if inline.is_some() {
                     return Err(format!("flag does not take a value: {}", arg.quote(true)));
                 }
-                println!(
-                    "route TYPE [--index INDEX | ROUTE_INDEX] [--layer LAYER] [--include-reference] [--json | --dispatch-observer ID]"
-                );
-                return Ok(());
+                return Ok(None);
             }
             "--index" => {
                 index = Some(
@@ -76,6 +85,33 @@ fn run() -> Result<(), String> {
         return Err("invalid layer".into());
     }
     let index = index.ok_or("select --index or ROUTE_INDEX")?;
+    Ok(Some(RouteArgs {
+        typ,
+        layer,
+        index,
+        reference,
+        json,
+        dispatch,
+    }))
+}
+
+fn run() -> Result<(), String> {
+    let args = env::args_os().skip(1).map(|arg| PyString::from_os(&arg));
+    let default_index = env::var_os("ROUTE_INDEX").map(|path| PyString::from_os(&path));
+    let Some(RouteArgs {
+        typ,
+        layer,
+        index,
+        reference,
+        json,
+        dispatch,
+    }) = parse_args(args, default_index)?
+    else {
+        println!(
+            "route TYPE [--index INDEX | ROUTE_INDEX] [--layer LAYER] [--include-reference] [--json | --dispatch-observer ID]"
+        );
+        return Ok(());
+    };
     let layer = layer.as_ref().and_then(PyString::as_str);
     let r = if let Some(observer_id) = dispatch.as_ref() {
         artifact_route::dispatch_observer(&typ, layer, &index, observer_id)?
@@ -97,7 +133,6 @@ fn run() -> Result<(), String> {
     let output = format!("{output}\n");
     #[cfg(windows)]
     let output = output.replace("\r\n", "\n").replace('\n', "\r\n");
-    use std::io::Write;
     std::io::stdout()
         .lock()
         .write_all(output.as_bytes())

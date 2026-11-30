@@ -1,5 +1,5 @@
 //! Read-only family routing in manifest order.
-use fancy_regex::Regex;
+mod prose_table;
 pub mod pystring;
 pub mod value;
 use std::{
@@ -44,40 +44,9 @@ fn arr(v: &V) -> Vec<V> {
 fn default(v: &V, k: &str, d: V) -> V {
     v.get(k).cloned().unwrap_or(d)
 }
-fn heading_rx() -> &'static Regex {
-    static RX: OnceLock<Regex> = OnceLock::new();
-    RX.get_or_init(|| Regex::new(r"(?m)^#+\s*\d*\.?\s*Hand-offs.*?$").expect("constant pattern"))
-}
-fn next_heading_rx() -> &'static Regex {
-    static RX: OnceLock<Regex> = OnceLock::new();
-    RX.get_or_init(|| Regex::new(r"^#+\s").expect("constant pattern"))
-}
 fn line_suffix_rx() -> &'static python_codepoints::regex::Regex {
     static RX: OnceLock<python_codepoints::regex::Regex> = OnceLock::new();
     RX.get_or_init(|| python_codepoints::regex::Regex::new(r":\d+$").expect("constant pattern"))
-}
-fn range_rx() -> &'static python_codepoints::regex::Regex {
-    static RX: OnceLock<python_codepoints::regex::Regex> = OnceLock::new();
-    RX.get_or_init(|| {
-        python_codepoints::regex::Regex::new(
-            r"`([\w.-]+)/([A-Za-z.]*?)(\d+)`\s*(?:to|through|-|–)\s*`(?:([\w.-]+)/)?\2(\d+)`",
-        )
-        .expect("constant pattern")
-    })
-}
-fn token_rx() -> &'static python_codepoints::regex::Regex {
-    static RX: OnceLock<python_codepoints::regex::Regex> = OnceLock::new();
-    RX.get_or_init(|| python_codepoints::regex::Regex::new(r"`([^`]+)`").expect("constant pattern"))
-}
-fn id_rx() -> &'static python_codepoints::regex::Regex {
-    static RX: OnceLock<python_codepoints::regex::Regex> = OnceLock::new();
-    RX.get_or_init(|| {
-        python_codepoints::regex::Regex::new(r"^[\w.-]+/[\w.-]+$").expect("constant pattern")
-    })
-}
-fn digit_rx() -> &'static python_codepoints::regex::Regex {
-    static RX: OnceLock<python_codepoints::regex::Regex> = OnceLock::new();
-    RX.get_or_init(|| python_codepoints::regex::Regex::new(r"^\d$").expect("constant pattern"))
 }
 fn clean(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
@@ -167,98 +136,6 @@ fn brief(key: &PyString, f: &V) -> V {
     json!({"id":key,"name":default(f,"name",json!("")),"kind":default(f,"kind",json!("observer")),"layer":f["layer"],"status":default(f,"status",json!("active")),"artifact_types":default(f,"artifact_types",json!([])),"path":f["_path"],"calibration":f["calibration"]["status"]})
 }
 
-// Decimal endpoint arithmetic stays in the prose bridge. Captures and Unicode
-// decimal membership come from the existing checked code-point regex owner.
-// Endpoint size never determines the number of identifiers we allocate.
-#[derive(Clone)]
-struct ProseNumber(Vec<u8>);
-impl ProseNumber {
-    fn normalized(mut digits: Vec<u8>) -> Self {
-        let first = digits
-            .iter()
-            .position(|d| *d != 0)
-            .unwrap_or(digits.len() - 1);
-        digits.drain(..first);
-        Self(digits)
-    }
-    fn read(text: &PyString, digit: &python_codepoints::regex::Regex) -> Result<Self> {
-        let mut digits = Vec::with_capacity(text.len());
-        for &point in text.points() {
-            let value = if (u32::from(b'0')..=u32::from(b'9')).contains(&point) {
-                (point - u32::from(b'0')) as u8
-            } else {
-                // Unicode decimal blocks consist of adjacent groups of ten.
-                // Ask the shared regex for membership rather than duplicating
-                // its Unicode tables or using char::to_digit's ASCII subset.
-                let mut first = point;
-                while first > 0 && digit.is_match(&PyString::from_points(vec![first - 1])?)? {
-                    first -= 1;
-                }
-                ((point - first) % 10) as u8
-            };
-            digits.push(value);
-        }
-        Ok(Self::normalized(digits))
-    }
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.0
-            .len()
-            .cmp(&other.0.len())
-            .then_with(|| self.0.cmp(&other.0))
-    }
-    fn step(&mut self, up: bool) {
-        if up {
-            for digit in self.0.iter_mut().rev() {
-                if *digit < 9 {
-                    *digit += 1;
-                    return;
-                }
-                *digit = 0;
-            }
-            self.0.insert(0, 1);
-        } else {
-            for digit in self.0.iter_mut().rev() {
-                if *digit > 0 {
-                    *digit -= 1;
-                    break;
-                }
-                *digit = 9;
-            }
-            *self = Self::normalized(std::mem::take(&mut self.0));
-        }
-    }
-    fn count_to(&self, other: &Self) -> Self {
-        let (high, low) = if self.cmp(other).is_lt() {
-            (other, self)
-        } else {
-            (self, other)
-        };
-        let mut digits = high.0.clone();
-        let mut lower = low.0.iter().rev();
-        let mut borrow = 0i16;
-        for digit in digits.iter_mut().rev() {
-            let difference = i16::from(*digit) - i16::from(*lower.next().unwrap_or(&0)) - borrow;
-            borrow = i16::from(difference < 0);
-            *digit = (difference + 10 * borrow) as u8;
-        }
-        let mut count = Self::normalized(digits);
-        count.step(true);
-        count
-    }
-    fn within(&self, budget: usize) -> Option<usize> {
-        self.0.iter().try_fold(0usize, |value, digit| {
-            value
-                .checked_mul(10)?
-                .checked_add(usize::from(*digit))
-                .filter(|n| *n <= budget)
-        })
-    }
-    fn spelling(&self, width: usize) -> String {
-        let value: String = self.0.iter().map(|d| char::from(b'0' + *d)).collect();
-        format!("{value:0>width$}")
-    }
-}
-
 /// Read the existing prose API; the routing entry also preserves checked-regex errors.
 pub fn prose(path: &Path) -> Option<Vec<V>> {
     read_prose(path, None).ok().flatten()
@@ -278,151 +155,10 @@ fn read_prose(path: &Path, root: Option<&Path>) -> Result<Option<Vec<V>>> {
         Err(_) => return Ok(None),
     };
     match String::from_utf8(bytes) {
-        Ok(text) => prose_rows(&text),
+        Ok(text) => prose_table::prose_rows(&text),
         Err(_) => Ok(None),
     }
 }
-fn prose_rows(text: &str) -> Result<Option<Vec<V>>> {
-    let Some(heading) = heading_rx().find(text).map_err(|e| e.to_string())? else {
-        return Ok(None);
-    };
-    let mut rows = Vec::new();
-    let mut header = false;
-    let range = range_rx();
-    let token = token_rx();
-    let id = id_rx();
-    let digit = digit_rx();
-    for line in text[heading.end()..].lines() {
-        if next_heading_rx()
-            .is_match(line)
-            .map_err(|e| e.to_string())?
-        {
-            break;
-        }
-        if !line.trim().starts_with('|') {
-            if header && !rows.is_empty() {
-                break;
-            } else {
-                continue;
-            }
-        }
-        let cells: Vec<_> = line
-            .trim()
-            .trim_matches('|')
-            .split('|')
-            .map(str::trim)
-            .collect();
-        if !header {
-            if cells[0].to_lowercase().starts_with("interim") {
-                header = true
-            }
-            continue;
-        }
-        if cells.iter().all(|c| c.chars().all(|x| "-: ".contains(x))) {
-            continue;
-        }
-        let judged: PyString = cells.get(1).copied().unwrap_or("").into();
-        let mut obs = Vec::<PyString>::new();
-        let mut notes = Vec::<PyString>::new();
-        let mut spans = Vec::new();
-        let mut remaining = 1000usize;
-        for captures in range.captures_all(&judged)? {
-            let group = |n| captures.get(n).map(|span| judged.slice(span));
-            let repo = group(1).ok_or("prose range repository missing")?;
-            let prefix = group(2).ok_or("prose range prefix missing")?;
-            let a = group(3).ok_or("prose range start missing")?;
-            let end_repo = group(4).unwrap_or_else(|| repo.clone());
-            let b = group(5).ok_or("prose range end missing")?;
-            let start = ProseNumber::read(&a, digit)?;
-            let stop = ProseNumber::read(&b, digit)?;
-            let count = start.count_to(&stop);
-            let bounded = count.within(remaining);
-            let padded =
-                (a.len() > 1 && a.starts_scalar("0")) || (b.len() > 1 && b.starts_scalar("0"));
-            let problem = if repo != end_repo {
-                Some("endpoints name different repositories".to_owned())
-            } else if padded && a.len() != b.len() {
-                Some("endpoints use different numeric ID widths".to_owned())
-            } else if bounded.is_none() {
-                Some(format!(
-                    "{} IDs exceed the remaining expansion budget of {remaining}",
-                    count.spelling(0)
-                ))
-            } else {
-                None
-            };
-            if let Some(problem) = problem {
-                obs.push(PyString::format(
-                    "{}/{}{}",
-                    &[repo.clone(), prefix.clone(), a],
-                ));
-                obs.push(PyString::format("{}/{}{}", &[end_repo, prefix.clone(), b]));
-                notes.push(PyString::format(
-                    "{}: {}; range not expanded, endpoints retained",
-                    &[group(0).ok_or("prose range span missing")?, problem.into()],
-                ));
-            } else {
-                let count = bounded.ok_or("prose range budget invariant")?;
-                let width = if padded { a.len() } else { 0 };
-                let up = !start.cmp(&stop).is_gt();
-                let mut number = start;
-                for i in 0..count {
-                    obs.push(PyString::format(
-                        "{}/{}{}",
-                        &[repo.clone(), prefix.clone(), number.spelling(width).into()],
-                    ));
-                    if i + 1 < count {
-                        number.step(up);
-                    }
-                }
-                // Budget is spent before observer de-duplication, once per matched range.
-                remaining -= count;
-            }
-            spans.push(captures.get(0).ok_or("prose range span missing")?);
-        }
-        let mut rest = judged.clone();
-        for span in spans.into_iter().rev() {
-            let mut next = rest.slice(0..span.start);
-            next.append(&" ".into());
-            next.append(&rest.slice(span.end..rest.len()));
-            rest = next;
-        }
-        for captures in token.captures_all(&rest)? {
-            let candidate = rest.slice(captures.get(1).ok_or("prose token missing")?);
-            if id
-                .find(&candidate)?
-                .is_some_and(|m| m.start == 0 && m.end == candidate.len())
-            {
-                obs.push(candidate);
-            }
-        }
-        let mut row = json!({"interim":cells[0],"passes_when":cells.get(2),"source":"prose table"});
-        if !notes.is_empty() {
-            row["range_limits"] = json!(notes);
-        }
-        if !obs.is_empty() {
-            let mut seen = BTreeSet::new();
-            obs.retain(|x| seen.insert(x.clone()));
-            row["observers"] = json!(obs);
-            if cells.get(1).is_some_and(|s| s.contains("bear on")) {
-                row["select"] = json!("bearing")
-            }
-        } else {
-            let low = cells.get(1).copied().unwrap_or("").to_lowercase();
-            row["judge"] = if low.starts_with("act") {
-                json!("act")
-            } else if low.contains("suite") {
-                json!("suite")
-            } else {
-                V::Null
-            };
-            row["judged_by_text"] = json!(judged)
-        }
-        rows.push(row);
-    }
-    Ok(header.then_some(rows))
-}
-
 pub fn route(typ: &str, layer: Option<&str>, index: &str, include_reference: bool) -> Result<V> {
     route_points(&typ.into(), layer, &index.into(), include_reference)
 }
@@ -435,13 +171,14 @@ pub fn route_points(
     route_points_from_index(typ, layer, index, include_reference, false)
 }
 
-fn route_points_from_index(
-    typ: &PyString,
-    layer: Option<&str>,
+type Family = (PyString, PathBuf, V);
+type NamedObserver = (PyString, V, BTreeSet<PyString>);
+
+fn load_families(
     index: &PyString,
-    include_reference: bool,
     require_unique_families: bool,
-) -> Result<V> {
+    limits: &mut Vec<PyString>,
+) -> Result<Vec<Family>> {
     let index_os = index.to_os();
     let input = load(Path::new(&index_os))?;
     if input.as_object().is_none() {
@@ -452,8 +189,7 @@ fn route_points_from_index(
     }
     let absolute = std::path::absolute(&index_os).map_err(|e| e.to_string())?;
     let base = absolute.parent().ok_or("index parent missing")?;
-    let mut families: Vec<(PyString, PathBuf, V)> = Vec::new();
-    let mut limits = Vec::<PyString>::new();
+    let mut families: Vec<Family> = Vec::new();
     for entry in arr(&input["manifests"]) {
         let path = entry["path"]
             .as_pystr()
@@ -534,6 +270,151 @@ fn route_points_from_index(
             }
         }
     }
+    Ok(families)
+}
+
+fn handoff_rows(
+    key: &PyString,
+    fam_root: &Path,
+    f: &V,
+    limits: &mut Vec<PyString>,
+) -> Result<(Vec<V>, &'static str)> {
+    if f["hand_offs"].is_null() {
+        Ok((
+            read_prose(
+                Path::new(
+                    &f["_path"]
+                        .as_pystr()
+                        .unwrap_or(&PyString::default())
+                        .to_os(),
+                ),
+                Some(fam_root),
+            )?
+            .unwrap_or_else(|| {
+                limits.push(PyString::format(
+                    "{}: no hand_offs field and no readable section 6 table in {}",
+                    &[key.clone(), string(&f["_path"])],
+                ));
+                vec![]
+            }),
+            "prose table",
+        ))
+    } else {
+        let rows = f["hand_offs"]
+            .as_array()
+            .ok_or("hand_offs must be an array")?;
+        Ok((rows.clone(), "declared"))
+    }
+}
+
+fn resolve_handoff(
+    key: &PyString,
+    r: V,
+    source: &str,
+    families: &[Family],
+    observers: &mut Vec<NamedObserver>,
+    limits: &mut Vec<PyString>,
+) -> Result<V> {
+    if source == "prose table" {
+        for note in arr(&r["range_limits"]) {
+            limits.push(PyString::format(
+                "{}: hand-off '{}': {}",
+                &[key.clone(), string(&r["interim"]), string(&note)],
+            ));
+        }
+    }
+    if !r.is_null() && r.as_object().is_none() {
+        return Err("hand-off must be object".into());
+    }
+    let mut row = r.clone();
+    row["select"] = if truth(&r["observers"]) {
+        default(&r, "select", json!("all"))
+    } else {
+        r["select"].clone()
+    };
+    row["source"] = default(&r, "source", json!(source));
+    row["observers"] = json!([]);
+    if !truth(&r["observers"]) && !truth(&r["judge"]) && !truth(&r["judged_by_text"]) {
+        limits.push(PyString::format(
+            "{}: hand-off '{}' names neither observers nor a judge",
+            &[key.clone(), string(&r["interim"])],
+        ))
+    }
+    if !r["observers"].is_null() && !r["observers"].is_array() {
+        return Err("hand-off observers must be an array".into());
+    }
+    for oid in arr(&r["observers"]) {
+        row["observers"].as_array_mut().unwrap().push(oid.clone());
+        let oid = oid.as_pystr().ok_or("observer id must be string")?;
+        let Some((_, _, o)) = families.iter().find(|(k, _, _)| k == oid) else {
+            limits.push(PyString::format(
+                "{}: hand-off '{}' names {}, which is not in the index",
+                &[key.clone(), string(&r["interim"]), oid.clone()],
+            ));
+            continue;
+        };
+        if default(o, "kind", json!("observer")) != "observer" {
+            limits.push(PyString::format(
+                "{}: hand-off '{}' names {}, whose kind is not observer",
+                &[key.clone(), string(&r["interim"]), oid.clone()],
+            ));
+            continue;
+        }
+        if o["status"] == "reference" {
+            limits.push(PyString::format(
+                "{} is a reference family (a source copy kept for lineage), named by {}",
+                &[oid.clone(), key.clone()],
+            ))
+        }
+        let pos = if let Some(i) = observers.iter().position(|(k, _, _)| k == oid) {
+            i
+        } else {
+            let mut b = brief(oid, o);
+            b["packet_builder"] = o["assembler"].clone();
+            b["named_by"] = json!([]);
+            observers.push((oid.to_owned(), b, BTreeSet::new()));
+            observers.len() - 1
+        };
+        observers[pos].1["named_by"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"assembler":key,"interim":r["interim"],"select":row["select"]}));
+        observers[pos].2.insert(string(&row["source"]));
+    }
+    row.as_object_mut()
+        .ok_or("hand-off must be object")?
+        .retain(|_, v| !v.is_null());
+    Ok(row)
+}
+
+fn assemble(
+    family: &Family,
+    families: &[Family],
+    observers: &mut Vec<NamedObserver>,
+    limits: &mut Vec<PyString>,
+) -> Result<V> {
+    let (key, fam_root, f) = family;
+    let (rows, source) = handoff_rows(key, fam_root, f, limits)?;
+    let out_rows = rows
+        .into_iter()
+        .map(|row| resolve_handoff(key, row, source, families, observers, limits))
+        .collect::<Result<Vec<_>>>()?;
+    let mut b = brief(key, f);
+    b["runs"] = f["assembler"].clone();
+    b["hand_offs_source"] = json!(source);
+    b["hand_offs"] = json!(out_rows);
+    Ok(b)
+}
+
+fn route_points_from_index(
+    typ: &PyString,
+    layer: Option<&str>,
+    index: &PyString,
+    include_reference: bool,
+    require_unique_families: bool,
+) -> Result<V> {
+    let mut limits = Vec::new();
+    let families = load_families(index, require_unique_families, &mut limits)?;
     let usable = |f: &V| include_reference || f["status"] != "reference";
     let matching = |f: &V| {
         arr(&f["artifact_types"]).iter().any(|v| {
@@ -557,117 +438,12 @@ fn route_points_from_index(
             })
             .collect::<Vec<_>>()
     };
-    let mut assemblers = Vec::new();
-    let mut observers: Vec<(PyString, V, BTreeSet<PyString>)> = Vec::new();
-    for (key, fam_root, f) in families
+    let mut observers = Vec::new();
+    let assemblers = families
         .iter()
         .filter(|(_, _, f)| f["kind"] == "assembler" && usable(f) && matching(f))
-    {
-        let (rows, source) = if f["hand_offs"].is_null() {
-            (
-                read_prose(
-                    Path::new(
-                        &f["_path"]
-                            .as_pystr()
-                            .unwrap_or(&PyString::default())
-                            .to_os(),
-                    ),
-                    Some(fam_root),
-                )?
-                .unwrap_or_else(|| {
-                    limits.push(PyString::format(
-                        "{}: no hand_offs field and no readable section 6 table in {}",
-                        &[key.clone(), string(&f["_path"])],
-                    ));
-                    vec![]
-                }),
-                "prose table",
-            )
-        } else {
-            let rows = f["hand_offs"]
-                .as_array()
-                .ok_or("hand_offs must be an array")?;
-            (rows.clone(), "declared")
-        };
-        let mut out_rows = Vec::new();
-        for r in rows {
-            if source == "prose table" {
-                for note in arr(&r["range_limits"]) {
-                    limits.push(PyString::format(
-                        "{}: hand-off '{}': {}",
-                        &[key.clone(), string(&r["interim"]), string(&note)],
-                    ));
-                }
-            }
-            if !r.is_null() && r.as_object().is_none() {
-                return Err("hand-off must be object".into());
-            }
-            let mut row = r.clone();
-            row["select"] = if truth(&r["observers"]) {
-                default(&r, "select", json!("all"))
-            } else {
-                r["select"].clone()
-            };
-            row["source"] = default(&r, "source", json!(source));
-            row["observers"] = json!([]);
-            if !truth(&r["observers"]) && !truth(&r["judge"]) && !truth(&r["judged_by_text"]) {
-                limits.push(PyString::format(
-                    "{}: hand-off '{}' names neither observers nor a judge",
-                    &[key.clone(), string(&r["interim"])],
-                ))
-            }
-            if !r["observers"].is_null() && !r["observers"].is_array() {
-                return Err("hand-off observers must be an array".into());
-            }
-            for oid in arr(&r["observers"]) {
-                row["observers"].as_array_mut().unwrap().push(oid.clone());
-                let oid = oid.as_pystr().ok_or("observer id must be string")?;
-                let Some((_, _, o)) = families.iter().find(|(k, _, _)| k == oid) else {
-                    limits.push(PyString::format(
-                        "{}: hand-off '{}' names {}, which is not in the index",
-                        &[key.clone(), string(&r["interim"]), oid.clone()],
-                    ));
-                    continue;
-                };
-                if default(o, "kind", json!("observer")) != "observer" {
-                    limits.push(PyString::format(
-                        "{}: hand-off '{}' names {}, whose kind is not observer",
-                        &[key.clone(), string(&r["interim"]), oid.clone()],
-                    ));
-                    continue;
-                }
-                if o["status"] == "reference" {
-                    limits.push(PyString::format(
-                        "{} is a reference family (a source copy kept for lineage), named by {}",
-                        &[oid.clone(), key.clone()],
-                    ))
-                }
-                let pos = if let Some(i) = observers.iter().position(|(k, _, _)| k == oid) {
-                    i
-                } else {
-                    let mut b = brief(oid, o);
-                    b["packet_builder"] = o["assembler"].clone();
-                    b["named_by"] = json!([]);
-                    observers.push((oid.to_owned(), b, BTreeSet::new()));
-                    observers.len() - 1
-                };
-                observers[pos].1["named_by"]
-                    .as_array_mut()
-                    .unwrap()
-                    .push(json!({"assembler":key,"interim":r["interim"],"select":row["select"]}));
-                observers[pos].2.insert(string(&row["source"]));
-            }
-            row.as_object_mut()
-                .ok_or("hand-off must be object")?
-                .retain(|_, v| !v.is_null());
-            out_rows.push(row);
-        }
-        let mut b = brief(key, f);
-        b["runs"] = f["assembler"].clone();
-        b["hand_offs_source"] = json!(source);
-        b["hand_offs"] = json!(out_rows);
-        assemblers.push(b);
-    }
+        .map(|family| assemble(family, &families, &mut observers, &mut limits))
+        .collect::<Result<Vec<_>>>()?;
     let obs: Vec<V> = if assemblers.is_empty() {
         drawn("observer")
             .iter()
