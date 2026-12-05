@@ -35,6 +35,21 @@ impl Fixture {
     fn route(&self) -> artifact_route::Result<artifact_route::value::Value> {
         artifact_route::route("image", None, self.index().to_str().unwrap(), false)
     }
+
+    fn dispatch(&self, id: &str) -> std::process::Output {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_route"));
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x0800_0000);
+        }
+        command
+            .args(["image", "--index"])
+            .arg(self.index())
+            .args(["--dispatch-observer", id])
+            .output()
+            .unwrap()
+    }
 }
 
 impl Drop for Fixture {
@@ -122,20 +137,7 @@ fn dispatch_requires_complete_manifests_and_an_active_observer() {
         )
         .unwrap();
     };
-    let dispatch = |id: &str| {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_route"));
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            command.creation_flags(0x0800_0000);
-        }
-        command
-            .args(["image", "--index"])
-            .arg(fixture.index())
-            .args(["--dispatch-observer", id])
-            .output()
-            .unwrap()
-    };
+    let dispatch = |id: &str| fixture.dispatch(id);
     write("observer", "active", "candidate");
     let output = dispatch("fixture/candidate");
     assert!(output.status.success(), "{output:?}");
@@ -190,7 +192,10 @@ fn dispatch_requires_complete_manifests_and_an_active_observer() {
         r#"{"families":[{"kind":"observer","status":"active"}]}"#,
     )
     .unwrap();
-    refused("fixture/candidate", "manifest family has no nonempty string ID");
+    refused(
+        "fixture/candidate",
+        "manifest family has no nonempty string ID",
+    );
     let other = fixture.0.join("other.json");
     std::fs::write(
         &other,
@@ -204,8 +209,82 @@ fn dispatch_requires_complete_manifests_and_an_active_observer() {
             .to_string()
             .ends_with("different.md")
     );
-    refused("fixture/candidate", "manifest declares a duplicate family ID");
+    refused(
+        "fixture/candidate",
+        "manifest declares a duplicate family ID",
+    );
 
     std::fs::write(other, r#"{"families":[]}"#).unwrap();
     assert!(dispatch("fixture/candidate").status.success());
+}
+
+#[test]
+fn dispatch_preserves_definition_selectors_from_the_selected_manifest() {
+    let fixture = Fixture::new(r#"{"judge":"suite"}"#);
+    for (path, selector) in [
+        ("catalog.json#module-規則", Some("#module-規則")),
+        ("catalog.json:42", Some(":42")),
+        ("catalog.json:42#heading", Some(":42#heading")),
+        ("catalog.json", None),
+    ] {
+        std::fs::write(
+            fixture.0.join("manifest.json"),
+            format!(
+                r#"{{"repo":"fixture","families":[
+                    {{"id":"a","kind":"assembler","artifact_types":["image"],
+                      "hand_offs":[{{"interim":"draft","observers":["fixture/candidate"]}}]}},
+                    {{"id":"candidate","path":"{path}"}}
+                ]}}"#
+            ),
+        )
+        .unwrap();
+        let output = fixture.dispatch("fixture/candidate");
+        assert!(output.status.success(), "{path}: {output:?}");
+        let receipt: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let observer = &receipt["observer"];
+        let result = fixture.route().unwrap();
+        let route_observer = &result["observers"][0];
+        let resolved_path = route_observer["path"].as_str().unwrap();
+        assert!(resolved_path.ends_with("/catalog.json"), "{path}");
+        assert_eq!(observer["path"], resolved_path, "{path}");
+        assert!(route_observer.get("definition_selector").is_none());
+        assert_eq!(
+            observer.get("definition_selector"),
+            selector.map(serde_json::Value::from).as_ref(),
+            "{path}"
+        );
+    }
+}
+
+#[test]
+fn dispatch_refuses_observers_without_a_definition_file_path() {
+    let fixture = Fixture::new(r#"{"judge":"suite"}"#);
+    for path in [
+        "",
+        r#", "path":17"#,
+        r#", "path":"""#,
+        r##", "path":"#anchor""##,
+    ] {
+        std::fs::write(
+            fixture.0.join("manifest.json"),
+            format!(
+                r#"{{"repo":"fixture","families":[
+                    {{"id":"candidate","artifact_types":["image"]{path}}}
+                ]}}"#
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            fixture.route().unwrap()["observers"][0]["id"],
+            "fixture/candidate"
+        );
+        let output = fixture.dispatch("fixture/candidate");
+        assert_eq!(output.status.code(), Some(2), "{path}: {output:?}");
+        assert!(output.stdout.is_empty(), "{path}: {output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr)
+                .contains("selected observer has no definition path"),
+            "{path}: {output:?}"
+        );
+    }
 }

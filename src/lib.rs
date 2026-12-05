@@ -48,6 +48,12 @@ fn line_suffix_rx() -> &'static python_codepoints::regex::Regex {
     static RX: OnceLock<python_codepoints::regex::Regex> = OnceLock::new();
     RX.get_or_init(|| python_codepoints::regex::Regex::new(r":\d+$").expect("constant pattern"))
 }
+fn definition_path_end(path: &PyString) -> Result<usize> {
+    let end = path.find('#').unwrap_or(path.len());
+    Ok(line_suffix_rx()
+        .find(&path.slice(0..end))?
+        .map_or(end, |m| m.start))
+}
 fn clean(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for part in path.components() {
@@ -65,11 +71,7 @@ fn resolve(root: &Path, rel: &PyString) -> Result<PathBuf> {
     if rel.points().contains(&0) {
         return Err("family path contains embedded NUL".into());
     }
-    let end = rel.find('#').unwrap_or(rel.len());
-    let end = line_suffix_rx()
-        .find(&rel.slice(0..end))?
-        .map_or(end, |m| m.start);
-    let sliced = rel.slice(0..end);
+    let sliced = rel.slice(0..definition_path_end(rel)?);
     let pts = sliced.points();
     if pts.is_empty() {
         return Ok(root.to_owned());
@@ -168,7 +170,9 @@ pub fn route_points(
     index: &PyString,
     include_reference: bool,
 ) -> Result<V> {
-    route_points_from_index(typ, layer, index, include_reference, false)
+    let mut limits = Vec::new();
+    let families = load_families(index, false, &mut limits)?;
+    route_families(typ, layer, index, include_reference, &families, limits)
 }
 
 type Family = (PyString, PathBuf, V);
@@ -406,15 +410,14 @@ fn assemble(
     Ok(b)
 }
 
-fn route_points_from_index(
+fn route_families(
     typ: &PyString,
     layer: Option<&str>,
     index: &PyString,
     include_reference: bool,
-    require_unique_families: bool,
+    families: &[Family],
+    mut limits: Vec<PyString>,
 ) -> Result<V> {
-    let mut limits = Vec::new();
-    let families = load_families(index, require_unique_families, &mut limits)?;
     let usable = |f: &V| include_reference || f["status"] != "reference";
     let matching = |f: &V| {
         arr(&f["artifact_types"]).iter().any(|v| {
@@ -442,7 +445,7 @@ fn route_points_from_index(
     let assemblers = families
         .iter()
         .filter(|(_, _, f)| f["kind"] == "assembler" && usable(f) && matching(f))
-        .map(|family| assemble(family, &families, &mut observers, &mut limits))
+        .map(|family| assemble(family, families, &mut observers, &mut limits))
         .collect::<Result<Vec<_>>>()?;
     let obs: Vec<V> = if assemblers.is_empty() {
         drawn("observer")
@@ -481,14 +484,17 @@ fn route_points_from_index(
     )
 }
 /// Read the selected route afresh and authorize only an active observer on a
-/// route with unique family IDs and no manifest or hand-off limits.
+/// route with unique family IDs and no manifest or hand-off limits. The
+/// selected observer must declare a definition path.
 pub fn dispatch_observer(
     typ: &PyString,
     layer: Option<&str>,
     index: &PyString,
     observer_id: &PyString,
 ) -> Result<V> {
-    let route = route_points_from_index(typ, layer, index, false, true)?;
+    let mut limits = Vec::new();
+    let families = load_families(index, true, &mut limits)?;
+    let route = route_families(typ, layer, index, false, &families, limits)?;
     let limits = route["limits"].as_array().expect("route emits limits");
     if !limits.is_empty() {
         let detail = limits
@@ -498,7 +504,7 @@ pub fn dispatch_observer(
             .collect::<Vec<_>>();
         return Err(format!("incomplete route: {}", detail.join("; ")));
     }
-    let observer = route["observers"]
+    let mut observer = route["observers"]
         .as_array()
         .expect("route emits observers")
         .iter()
@@ -507,7 +513,20 @@ pub fn dispatch_observer(
                 && row["kind"] == "observer"
                 && row["status"] == "active"
         })
+        .cloned()
         .ok_or("selected observer is not eligible")?;
+    let definition = families
+        .iter()
+        .find(|(id, _, _)| id == observer_id)
+        .and_then(|(_, _, family)| family["path"].as_pystr())
+        .ok_or("selected observer has no definition path")?;
+    let end = definition_path_end(definition)?;
+    if end == 0 {
+        return Err("selected observer has no definition path".into());
+    }
+    if end < definition.len() {
+        observer["definition_selector"] = json!(definition.slice(end..definition.len()));
+    }
     Ok(json!({
         "schema": "artifact-route/observer-dispatch/v1",
         "completion": "complete",
