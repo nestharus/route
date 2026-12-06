@@ -261,6 +261,7 @@ impl Containers<'_> {
         Err("unterminated string".into())
     }
     fn value(&mut self, depth: usize) -> Result<Value, String> {
+        use std::collections::{HashMap, hash_map::Entry};
         self.ws();
         match self.peek() {
             Some(b'"') => self.string(),
@@ -271,12 +272,15 @@ impl Containers<'_> {
                 self.pos += 1;
                 self.ws();
                 let close = if open == b'{' { b'}' } else { b']' };
-                let mut object = Object::default();
+                // A duplicate key keeps its first position and takes the last value,
+                // as Object::insert does, with each key's position indexed.
+                let mut object = Vec::new();
+                let mut position: HashMap<PyString, usize> = HashMap::new();
                 let mut array = Vec::new();
                 if self.peek() == Some(close) {
                     self.pos += 1;
                     return Ok(if open == b'{' {
-                        Value::Object(object)
+                        Value::Object(Object(object))
                     } else {
                         Value::Array(array)
                     });
@@ -292,7 +296,14 @@ impl Containers<'_> {
                             return Err("object colon".into());
                         }
                         self.pos += 1;
-                        object.insert(key, self.value(depth + 1)?);
+                        let value = self.value(depth + 1)?;
+                        match position.entry(key) {
+                            Entry::Occupied(slot) => object[*slot.get()].1 = value,
+                            Entry::Vacant(slot) => {
+                                object.push((slot.key().clone(), value));
+                                slot.insert(object.len() - 1);
+                            }
+                        }
                     } else {
                         array.push(self.value(depth + 1)?);
                     }
@@ -309,7 +320,7 @@ impl Containers<'_> {
                     }
                 }
                 Ok(if open == b'{' {
-                    Value::Object(object)
+                    Value::Object(Object(object))
                 } else {
                     Value::Array(array)
                 })
@@ -501,6 +512,51 @@ mod tests {
             from_str(input).unwrap().encode(),
             r#"{"z":-9223372036854775809,"a":{"$serde_json::private::Number":"not-a-number"}}"#
         );
+    }
+    #[test]
+    fn container_fallback_indexes_keys_like_object_insert() {
+        let key_text = [r"\ud800", r"\udfff", r"�", r"😀", "k", "K", "", "n"];
+        let decode = |text: &str| match from_str(&format!(r#""{text}""#)) {
+            Ok(Value::String(key)) => key,
+            other => panic!("{text}: {other:?}"),
+        };
+        let number = |text: String| Value::Number(Number(text));
+        let (mut state, mut members, mut expected) = (78u64, Vec::new(), Object::default());
+        for i in 0..4000u64 {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let pick = (state >> 33) % 600;
+            let text = key_text
+                .get(pick as usize)
+                .map_or_else(|| format!("k{pick}"), |t| (*t).to_string());
+            let key = decode(&text);
+            let member = if i % 7 == 0 {
+                let mut inner = Object::default();
+                inner.insert(key.clone(), number(i.to_string()));
+                inner.insert("n".into(), number("0".into()));
+                inner.insert(key.clone(), number(format!("-{i}")));
+                members.push(format!(r#""{text}":{{"{text}":{i},"n":0,"{text}":-{i}}}"#));
+                Value::Object(inner)
+            } else {
+                members.push(format!(r#""{text}":{i}"#));
+                number(i.to_string())
+            };
+            expected.insert(key, member);
+        }
+        let input = format!("{{{}}}", members.join(","));
+        assert!(
+            codec::parse_ordered(&input).is_err(),
+            "duplicates force the fallback"
+        );
+        let expected = Value::Object(expected);
+        let parsed = from_str(&input).unwrap();
+        assert_eq!(parsed, expected);
+        assert_eq!(parsed.encode(), expected.encode());
+        let nested = from_str(&format!(r#"[{input},{{"a":[{input}],"a":{input}}}]"#)).unwrap();
+        assert_eq!(nested[0], expected);
+        assert_eq!(nested[1].as_object().unwrap().iter().count(), 1);
+        assert_eq!(nested[1]["a"], expected);
     }
 }
 

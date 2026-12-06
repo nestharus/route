@@ -21,7 +21,11 @@ Use `route TYPE --index INDEX.json --dispatch-observer REPO/ID` at a
 dispatch boundary. The command reads the manifests for that invocation and
 emits an `artifact-route/observer-dispatch/v1` JSON receipt with
 `completion: complete` only when the route has no limits and the selected
-family is an active observer with a declared definition path. A refusal exits
+family is an active observer with a declared definition path.
+That path must not name the manifest root itself, and none of its existing
+components below the root may leave the canonical manifest root through a
+symlink or junction or be a link whose target cannot be resolved; a
+definition file that does not exist yet is still admitted. A refusal exits
 nonzero with empty stdout.
 Consumers should check both exit status and the receipt before sending work.
 Load the recipient's definition from `observer.path`. When present,

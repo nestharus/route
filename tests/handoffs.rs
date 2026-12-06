@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 struct Fixture(PathBuf);
@@ -286,5 +286,136 @@ fn dispatch_refuses_observers_without_a_definition_file_path() {
                 .contains("selected observer has no definition path"),
             "{path}: {output:?}"
         );
+    }
+}
+
+fn write_candidate(fixture: &Fixture, root: &str, path: &str) {
+    let manifest = serde_json::json!({
+        "repo": "fixture",
+        "root": root,
+        "families": [
+            {"id": "a", "kind": "assembler", "artifact_types": ["image"],
+             "hand_offs": [{"interim": "draft", "observers": ["fixture/candidate"]}]},
+            {"id": "candidate", "kind": "observer", "status": "active", "path": path},
+        ],
+    });
+    std::fs::write(fixture.0.join("manifest.json"), manifest.to_string()).unwrap();
+}
+
+fn assert_dispatch(fixture: &Fixture, path: &str, refusal: Option<&str>) {
+    let output = fixture.dispatch("fixture/candidate");
+    match refusal {
+        Some(reason) => {
+            assert_eq!(output.status.code(), Some(2), "{path}: {output:?}");
+            assert!(output.stdout.is_empty(), "{path}: {output:?}");
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains(reason),
+                "{path}: {output:?}"
+            );
+        }
+        None => {
+            assert!(output.status.success(), "{path}: {output:?}");
+            let receipt: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(receipt["completion"], "complete", "{path}");
+        }
+    }
+}
+
+#[test]
+fn dispatch_refuses_definitions_that_name_the_manifest_root() {
+    let fixture = Fixture::new(r#"{"judge":"suite"}"#);
+    for path in [".", "./", "a/..", "sub/..", "./#sel", ".:12"] {
+        write_candidate(&fixture, ".", path);
+        assert_dispatch(
+            &fixture,
+            path,
+            Some("selected observer has no definition path"),
+        );
+    }
+    std::fs::create_dir(fixture.0.join("sub")).unwrap();
+    std::fs::write(fixture.0.join("sub/def.md"), "x").unwrap();
+    for path in ["observer.md", "sub/def.md", "sub/../observer.md#heading"] {
+        write_candidate(&fixture, ".", path);
+        assert_dispatch(&fixture, path, None);
+    }
+}
+
+#[cfg(windows)]
+const LINK_KINDS: [&str; 2] = ["junction", "symlink"];
+#[cfg(not(windows))]
+const LINK_KINDS: [&str; 1] = ["symlink"];
+
+/// Create a directory link at `at`; `false` only when this host does not
+/// permit symlinks (Windows without the privilege), so that kind is unknown.
+fn link(kind: &str, at: &Path, target: &Path) -> bool {
+    #[cfg(windows)]
+    if kind == "junction" {
+        use std::os::windows::process::CommandExt;
+        // cmd reads a `/` inside an unquoted path as a switch.
+        let native = |p: &Path| p.to_string_lossy().replace('/', "\\");
+        let output = Command::new("cmd")
+            .creation_flags(0x0800_0000)
+            .args(["/c", "mklink", "/J"])
+            .arg(native(at))
+            .arg(native(target))
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        return true;
+    }
+    assert_eq!(kind, "symlink");
+    #[cfg(windows)]
+    let made = std::os::windows::fs::symlink_dir(target, at);
+    #[cfg(not(windows))]
+    let made = std::os::unix::fs::symlink(target, at);
+    match made {
+        Ok(()) => true,
+        Err(e) if cfg!(windows) && e.raw_os_error() == Some(1314) => {
+            eprintln!("symlink fixtures are UNKNOWN on this host: {e}");
+            false
+        }
+        Err(e) => panic!("cannot create {kind} {at:?}: {e}"),
+    }
+}
+
+#[test]
+fn dispatch_refuses_definitions_that_escape_the_manifest_root_through_a_link() {
+    let fixture = Fixture::new(r#"{"judge":"suite"}"#);
+    let defs = fixture.0.join("defs");
+    let outside = fixture.0.join("outside");
+    std::fs::create_dir_all(defs.join("real")).unwrap();
+    std::fs::create_dir(&outside).unwrap();
+    std::fs::write(defs.join("real/def.md"), "x").unwrap();
+    std::fs::write(outside.join("def.md"), "x").unwrap();
+    let escape = Some("escapes manifest root");
+    let mut checked = Vec::new();
+    for kind in LINK_KINDS {
+        if !link(kind, &defs.join(format!("{kind}-out")), &outside) {
+            continue;
+        }
+        let missing = fixture.0.join("no-such-target");
+        assert!(link(kind, &defs.join(format!("{kind}-dangling")), &missing));
+        assert!(link(
+            kind,
+            &defs.join(format!("{kind}-in")),
+            &defs.join("real")
+        ));
+        for (path, refusal) in [
+            (format!("{kind}-out/def.md"), escape),
+            (format!("{kind}-out/missing.md"), escape),
+            (format!("{kind}-out/def.md:3#heading"), escape),
+            (format!("{kind}-dangling/def.md"), escape),
+            (format!("{kind}-in/def.md"), None),
+            (format!("{kind}-in/missing.md"), None),
+        ] {
+            write_candidate(&fixture, "defs", &path);
+            assert_dispatch(&fixture, &path, refusal);
+        }
+        checked.push(kind);
+    }
+    assert!(cfg!(not(windows)) || checked.contains(&"junction"));
+    for path in ["missing.md", "real/def.md", "absent/def.md"] {
+        write_candidate(&fixture, "defs", path);
+        assert_dispatch(&fixture, path, None);
     }
 }

@@ -176,7 +176,14 @@ pub fn route_points(
 }
 
 type Family = (PyString, PathBuf, V);
-type NamedObserver = (PyString, V, BTreeSet<PyString>);
+/// Families by key, first occurrence; load_families emits each key once.
+type FamilyIndex<'a> = std::collections::HashMap<&'a PyString, &'a V>;
+/// Collected observers in first-encounter order, indexed by family key.
+#[derive(Default)]
+struct Observers {
+    rows: Vec<(V, BTreeSet<PyString>)>,
+    position: std::collections::HashMap<PyString, usize>,
+}
 
 fn load_families(
     index: &PyString,
@@ -194,6 +201,7 @@ fn load_families(
     let absolute = std::path::absolute(&index_os).map_err(|e| e.to_string())?;
     let base = absolute.parent().ok_or("index parent missing")?;
     let mut families: Vec<Family> = Vec::new();
+    let mut position = std::collections::HashMap::new();
     for entry in arr(&input["manifests"]) {
         let path = entry["path"]
             .as_pystr()
@@ -263,13 +271,15 @@ fn load_families(
                 &root,
                 f["path"].as_pystr().unwrap_or(&PyString::default())
             )?));
-            if let Some((_, old_root, old)) = families.iter_mut().find(|(k, _, _)| k == &key) {
+            if let Some(&i) = position.get(&key) {
                 if require_unique_families {
                     return Err("manifest declares a duplicate family ID".into());
                 }
+                let (_, old_root, old) = &mut families[i];
                 *old_root = root.clone();
                 *old = f
             } else {
+                position.insert(key.clone(), families.len());
                 families.push((key, root.clone(), f))
             }
         }
@@ -315,10 +325,11 @@ fn resolve_handoff(
     key: &PyString,
     r: V,
     source: &str,
-    families: &[Family],
-    observers: &mut Vec<NamedObserver>,
+    families: &FamilyIndex,
+    observers: &mut Observers,
     limits: &mut Vec<PyString>,
 ) -> Result<V> {
+    use std::collections::hash_map::Entry;
     if source == "prose table" {
         for note in arr(&r["range_limits"]) {
             limits.push(PyString::format(
@@ -350,7 +361,7 @@ fn resolve_handoff(
     for oid in arr(&r["observers"]) {
         row["observers"].as_array_mut().unwrap().push(oid.clone());
         let oid = oid.as_pystr().ok_or("observer id must be string")?;
-        let Some((_, _, o)) = families.iter().find(|(k, _, _)| k == oid) else {
+        let Some(&o) = families.get(oid) else {
             limits.push(PyString::format(
                 "{}: hand-off '{}' names {}, which is not in the index",
                 &[key.clone(), string(&r["interim"]), oid.clone()],
@@ -370,20 +381,22 @@ fn resolve_handoff(
                 &[oid.clone(), key.clone()],
             ))
         }
-        let pos = if let Some(i) = observers.iter().position(|(k, _, _)| k == oid) {
-            i
-        } else {
-            let mut b = brief(oid, o);
-            b["packet_builder"] = o["assembler"].clone();
-            b["named_by"] = json!([]);
-            observers.push((oid.to_owned(), b, BTreeSet::new()));
-            observers.len() - 1
+        let pos = match observers.position.entry(oid.to_owned()) {
+            Entry::Occupied(slot) => *slot.get(),
+            Entry::Vacant(slot) => {
+                let mut b = brief(oid, o);
+                b["packet_builder"] = o["assembler"].clone();
+                b["named_by"] = json!([]);
+                observers.rows.push((b, BTreeSet::new()));
+                *slot.insert(observers.rows.len() - 1)
+            }
         };
-        observers[pos].1["named_by"]
+        let (named, sources) = &mut observers.rows[pos];
+        named["named_by"]
             .as_array_mut()
             .unwrap()
             .push(json!({"assembler":key,"interim":r["interim"],"select":row["select"]}));
-        observers[pos].2.insert(string(&row["source"]));
+        sources.insert(string(&row["source"]));
     }
     row.as_object_mut()
         .ok_or("hand-off must be object")?
@@ -393,8 +406,8 @@ fn resolve_handoff(
 
 fn assemble(
     family: &Family,
-    families: &[Family],
-    observers: &mut Vec<NamedObserver>,
+    families: &FamilyIndex,
+    observers: &mut Observers,
     limits: &mut Vec<PyString>,
 ) -> Result<V> {
     let (key, fam_root, f) = family;
@@ -441,11 +454,15 @@ fn route_families(
             })
             .collect::<Vec<_>>()
     };
-    let mut observers = Vec::new();
+    let mut by_key = FamilyIndex::with_capacity(families.len());
+    for (k, _, f) in families {
+        by_key.entry(k).or_insert(f);
+    }
+    let mut observers = Observers::default();
     let assemblers = families
         .iter()
         .filter(|(_, _, f)| f["kind"] == "assembler" && usable(f) && matching(f))
-        .map(|family| assemble(family, families, &mut observers, &mut limits))
+        .map(|family| assemble(family, &by_key, &mut observers, &mut limits))
         .collect::<Result<Vec<_>>>()?;
     let obs: Vec<V> = if assemblers.is_empty() {
         drawn("observer")
@@ -460,8 +477,9 @@ fn route_families(
             .collect()
     } else {
         observers
+            .rows
             .into_iter()
-            .map(|(_, mut b, s)| {
+            .map(|(mut b, s)| {
                 b["source"] = json!(s);
                 b
             })
@@ -515,15 +533,16 @@ pub fn dispatch_observer(
         })
         .cloned()
         .ok_or("selected observer is not eligible")?;
-    let definition = families
+    let (root, definition) = families
         .iter()
         .find(|(id, _, _)| id == observer_id)
-        .and_then(|(_, _, family)| family["path"].as_pystr())
+        .and_then(|(_, root, family)| Some((root, family["path"].as_pystr()?)))
         .ok_or("selected observer has no definition path")?;
     let end = definition_path_end(definition)?;
     if end == 0 {
         return Err("selected observer has no definition path".into());
     }
+    admit_definition(root, definition)?;
     if end < definition.len() {
         observer["definition_selector"] = json!(definition.slice(end..definition.len()));
     }
@@ -535,6 +554,44 @@ pub fn dispatch_observer(
         "index": route["index"],
         "observer": observer,
     }))
+}
+const LINK_ESCAPE: &str = "family path escapes manifest root via symlink";
+/// Admit a dispatch definition only when it does not name the manifest root
+/// itself and no existing prefix of it at or below the root leaves the
+/// canonical root through a symlink or junction, the containment `read_prose`
+/// enforces. A definition file that does not exist yet stays admissible.
+fn admit_definition(root: &Path, definition: &PyString) -> Result<()> {
+    let mut prefix = clean(root);
+    let resolved = resolve(root, definition)?;
+    // A resolved path outside the lexical root has no prefix at or below it.
+    let Ok(below) = resolved.strip_prefix(&prefix) else {
+        return Ok(());
+    };
+    if below.as_os_str().is_empty() {
+        return Err("selected observer has no definition path".into());
+    }
+    let Some(canon_root) = existing_canonical(&prefix)? else {
+        return Ok(());
+    };
+    for segment in below.components() {
+        prefix.push(segment);
+        if existing_canonical(&prefix)?.is_some_and(|canon| !canon.starts_with(&canon_root)) {
+            return Err(LINK_ESCAPE.into());
+        }
+    }
+    Ok(())
+}
+/// Canonicalize an existing entry; `None` when nothing exists there. A link
+/// whose target cannot be canonicalized is refused.
+fn existing_canonical(path: &Path) -> Result<Option<PathBuf>> {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return Ok(None);
+    };
+    match fs::canonicalize(path) {
+        Ok(canon) => Ok(Some(canon)),
+        Err(_) if meta.file_type().is_symlink() => Err(LINK_ESCAPE.into()),
+        Err(_) => Ok(None),
+    }
 }
 
 pub fn text(r: &V) -> PyString {
