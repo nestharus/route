@@ -1,11 +1,12 @@
 //! Parse the Markdown hand-off table format.
 
-use crate::{
-    Result, json,
-    value::{PyString, Value as V},
-};
+use crate::value::{Object, PyString, Value as V, value};
 use fancy_regex::Regex;
 use std::{collections::BTreeSet, sync::OnceLock};
+
+// Same type as the crate-root alias. This child module names no crate-root
+// item, so src/lib.rs <-> src/prose_table.rs cannot form a module cycle.
+type Result<T> = std::result::Result<T, String>;
 
 fn heading_rx() -> &'static Regex {
     static RX: OnceLock<Regex> = OnceLock::new();
@@ -246,27 +247,31 @@ pub(crate) fn prose_rows(text: &str) -> Result<Option<Vec<V>>> {
                 obs.push(candidate);
             }
         }
-        let mut row = json!({"interim":cells[0],"passes_when":cells.get(2),"source":"prose table"});
+        let mut fields = Object::default();
+        fields.insert("interim".into(), value(&cells[0]));
+        fields.insert("passes_when".into(), value(&cells.get(2)));
+        fields.insert("source".into(), value(&"prose table"));
+        let mut row = V::Object(fields);
         if !notes.is_empty() {
-            row["range_limits"] = json!(notes);
+            row["range_limits"] = value(&notes);
         }
         if !obs.is_empty() {
             let mut seen = BTreeSet::new();
             obs.retain(|x| seen.insert(x.clone()));
-            row["observers"] = json!(obs);
+            row["observers"] = value(&obs);
             if cells.get(1).is_some_and(|s| s.contains("bear on")) {
-                row["select"] = json!("bearing")
+                row["select"] = value(&"bearing")
             }
         } else {
             let low = cells.get(1).copied().unwrap_or("").to_lowercase();
             row["judge"] = if low.starts_with("act") {
-                json!("act")
+                value(&"act")
             } else if low.contains("suite") {
-                json!("suite")
+                value(&"suite")
             } else {
                 V::Null
             };
-            row["judged_by_text"] = json!(judged)
+            row["judged_by_text"] = value(&judged)
         }
         rows.push(row);
     }
