@@ -52,6 +52,9 @@ fn resolve_rejects_parent_traversal_and_absolute_paths() {
     let drive_slash = format!("{}:/etc/hosts", 'X');
     let drive_backslash = format!("{}:\\etc\\hosts", 'X');
     let drive_relative = format!("{}:relative_drive.md", 'X');
+    let mid_cur_drive = format!("./{}:outside-secret.md", 'X');
+    let mid_sub_drive = format!("sub/{}:/outside-secret.md", 'X');
+    let mid_parent_drive = format!("sub/../{}:outside-secret.md#anchor", 'X');
     let bad_paths = [
         "../secret.md",
         "sub/../../secret.md",
@@ -63,6 +66,9 @@ fn resolve_rejects_parent_traversal_and_absolute_paths() {
         drive_slash.as_str(),
         drive_backslash.as_str(),
         drive_relative.as_str(),
+        mid_cur_drive.as_str(),
+        mid_sub_drive.as_str(),
+        mid_parent_drive.as_str(),
     ];
     for bad in bad_paths {
         let manifest = serde_json::json!({

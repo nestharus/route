@@ -50,18 +50,21 @@ convention is used. The Codec is pinned to a published revision. A bounded
 container adapter preserves the reference's duplicate-key behavior (last value,
 first key position) and the former 127-container nesting allowance when the
 Codec's stricter container parser refuses those shapes. Scalar decoding still
-uses the shared Codec except for strings: a local string adapter admits isolated
-UTF-16 surrogates as Python does, without changing shared Codec admission. Both
-values and object keys retain those units. Unused fields cannot discard a family.
+uses the shared Codec except for strings and Python non-finite float constants:
+a local adapter admits isolated UTF-16 surrogates and `NaN`/`Infinity`/`-Infinity`
+as Python does, without changing shared Codec admission. Both values and object
+keys retain those units. Unused fields cannot discard a family.
 JSON uses `ensure_ascii=False`; an emitted isolated surrogate fails strict UTF-8
 output with exit 1 and no stdout. Text has the same failure for rendered strings.
 Native stderr summarizes `UnicodeEncodeError` instead of Python's traceback;
 this declared diagnostic difference affects stderr log readers.
 
 Number spelling deliberately differs for literal JSON consumers: original tokens
-are retained where Python rewrites decoded values. Examples are `1e2` versus
-`100.0`, `-0` versus `0`, `1.234567890123456789` versus
-`1.2345678901234567`, and `1e-400` versus `0.0`. The decoded values compare equal.
+are retained in JSON output where Python rewrites decoded values. Examples are
+`1e2` versus `100.0`, `-0` versus `0`, `1.234567890123456789` versus
+`1.2345678901234567`, and `1e-400` versus `0.0`. Family keys and rendered string
+fields use Python's decoded `str()` identity so decoded-equal numeric `repo`
+values resolve and replace identically to the reference.
 Exact large integers and recursive object key order remain preserved.
 
 String storage is shared with the audit front through the pinned

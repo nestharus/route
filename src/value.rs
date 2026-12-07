@@ -24,6 +24,64 @@ impl Number {
     pub fn as_f64(&self) -> Option<f64> {
         self.0.parse().ok()
     }
+    /// Render the decoded value using Python's `str(json.loads(token))` rules so
+    /// decoded-equal number tokens produce identical identity strings while JSON
+    /// output still retains the original source token.
+    pub fn to_python_string(&self) -> String {
+        match self.0.as_str() {
+            "NaN" => return "nan".into(),
+            "Infinity" => return "inf".into(),
+            "-Infinity" => return "-inf".into(),
+            _ => {}
+        }
+        if !self.0.contains(['.', 'e', 'E']) {
+            return if self.0 == "-0" {
+                "0".into()
+            } else {
+                self.0.clone()
+            };
+        }
+        let Ok(f) = self.0.parse::<f64>() else {
+            return self.0.clone();
+        };
+        if f.is_nan() {
+            return "nan".into();
+        }
+        if f == f64::INFINITY {
+            return "inf".into();
+        }
+        if f == f64::NEG_INFINITY {
+            return "-inf".into();
+        }
+        if f == 0.0 {
+            return if f.is_sign_negative() {
+                "-0.0".into()
+            } else {
+                "0.0".into()
+            };
+        }
+        let sign = if f.is_sign_negative() { "-" } else { "" };
+        let sci = format!("{:e}", f.abs());
+        let (mantissa, exp_str) = sci.split_once('e').expect("scientific format");
+        let exp: i32 = exp_str.parse().expect("scientific exponent");
+        if !(-4..16).contains(&exp) {
+            let exp_sign = if exp < 0 { '-' } else { '+' };
+            return format!("{sign}{mantissa}e{exp_sign}{:02}", exp.unsigned_abs());
+        }
+        let digits: String = mantissa.chars().filter(|&c| c != '.').collect();
+        if exp < 0 {
+            let zeros = "0".repeat((-exp - 1) as usize);
+            format!("{sign}0.{zeros}{digits}")
+        } else {
+            let int_len = (exp + 1) as usize;
+            if int_len >= digits.len() {
+                let zeros = "0".repeat(int_len - digits.len());
+                format!("{sign}{digits}{zeros}.0")
+            } else {
+                format!("{sign}{}.{}", &digits[..int_len], &digits[int_len..])
+            }
+        }
+    }
 }
 impl fmt::Display for Number {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -332,7 +390,11 @@ impl Containers<'_> {
                 }) {
                     self.pos += 1;
                 }
-                codec::parse(&self.text[start..self.pos]).map(|v| Value::from_codec(&v))
+                let token = &self.text[start..self.pos];
+                if matches!(token, "NaN" | "Infinity" | "-Infinity") {
+                    return Ok(Value::Number(Number(token.to_owned())));
+                }
+                codec::parse(token).map(|v| Value::from_codec(&v))
             }
         }
     }

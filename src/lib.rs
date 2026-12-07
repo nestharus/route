@@ -25,6 +25,7 @@ fn string(v: &V) -> PyString {
         V::String(s) => s.clone(),
         V::Null => "None".into(),
         V::Bool(b) => if *b { "True" } else { "False" }.into(),
+        V::Number(n) => n.to_python_string().into(),
         _ => v.to_string().into(),
     }
 }
@@ -67,6 +68,11 @@ fn clean(path: &Path) -> PathBuf {
     }
     out
 }
+fn has_drive_prefix(pts: &[u32]) -> bool {
+    pts.len() >= 2
+        && u8::try_from(pts[0]).is_ok_and(|b| b.is_ascii_alphabetic())
+        && pts[1] == u32::from(b':')
+}
 fn resolve(root: &Path, rel: &PyString) -> Result<PathBuf> {
     if rel.points().contains(&0) {
         return Err("family path contains embedded NUL".into());
@@ -79,13 +85,7 @@ fn resolve(root: &Path, rel: &PyString) -> Result<PathBuf> {
     // Enforce platform-independent containment on both Windows and Unix/Linux:
     // reject leading `/` or `\`, and reject ASCII drive prefixes (`X:...`) even on POSIX
     // where `std::path::Path` treats `\` and `X:` as ordinary filename bytes.
-    if pts[0] == u32::from(b'/') || pts[0] == u32::from(b'\\') {
-        return Err("family path must be relative to manifest root".into());
-    }
-    if pts.len() >= 2
-        && u8::try_from(pts[0]).is_ok_and(|b| b.is_ascii_alphabetic())
-        && pts[1] == u32::from(b':')
-    {
+    if pts[0] == u32::from(b'/') || pts[0] == u32::from(b'\\') || has_drive_prefix(pts) {
         return Err("family path must be relative to manifest root".into());
     }
     let normalized = sliced.slashes();
@@ -98,7 +98,16 @@ fn resolve(root: &Path, rel: &PyString) -> Result<PathBuf> {
     for part in rel_path.components() {
         match part {
             Component::CurDir => {}
-            Component::Normal(seg) => segments.push(seg),
+            Component::Normal(seg) => {
+                if has_drive_prefix(PyString::from_os(seg).points())
+                    || Path::new(seg)
+                        .components()
+                        .any(|c| matches!(c, Component::Prefix(_) | Component::RootDir))
+                {
+                    return Err("family path must be relative to manifest root".into());
+                }
+                segments.push(seg);
+            }
             Component::ParentDir => {
                 if segments.pop().is_none() {
                     return Err("family path escapes manifest root".into());
@@ -109,9 +118,13 @@ fn resolve(root: &Path, rel: &PyString) -> Result<PathBuf> {
             }
         }
     }
-    let mut out = clean(root);
+    let clean_root = clean(root);
+    let mut out = clean_root.clone();
     for seg in segments {
         out.push(seg);
+    }
+    if !out.starts_with(&clean_root) {
+        return Err("family path escapes manifest root".into());
     }
     Ok(out)
 }
@@ -556,26 +569,37 @@ pub fn dispatch_observer(
     }))
 }
 const LINK_ESCAPE: &str = "family path escapes manifest root via symlink";
-/// Admit a dispatch definition only when it does not name the manifest root
-/// itself and no existing prefix of it at or below the root leaves the
-/// canonical root through a symlink or junction, the containment `read_prose`
-/// enforces. A definition file that does not exist yet stays admissible.
+/// Admit a dispatch definition only when it stays strictly inside the
+/// OS-normalized manifest root (not equal to the root and not escaping via
+/// drive segments, Win32 root/device aliases, symlinks, or junctions). A
+/// definition file that does not exist yet stays admissible.
 fn admit_definition(root: &Path, definition: &PyString) -> Result<()> {
     let mut prefix = clean(root);
     let resolved = resolve(root, definition)?;
-    // A resolved path outside the lexical root has no prefix at or below it.
     let Ok(below) = resolved.strip_prefix(&prefix) else {
-        return Ok(());
+        return Err("family path escapes manifest root".into());
     };
     if below.as_os_str().is_empty() {
         return Err("selected observer has no definition path".into());
     }
-    let Some(canon_root) = existing_canonical(&prefix)? else {
-        return Ok(());
-    };
+    let abs_root = std::path::absolute(&prefix).map_err(|e| e.to_string())?;
+    let abs_resolved = std::path::absolute(&resolved).map_err(|e| e.to_string())?;
+    if abs_resolved == abs_root {
+        return Err("selected observer has no definition path".into());
+    }
+    if !abs_resolved.starts_with(&abs_root) {
+        return Err("family path escapes manifest root".into());
+    }
+    let canon_root = existing_canonical(&prefix)?;
     for segment in below.components() {
         prefix.push(segment);
-        if existing_canonical(&prefix)?.is_some_and(|canon| !canon.starts_with(&canon_root)) {
+        let abs_prefix = std::path::absolute(&prefix).map_err(|e| e.to_string())?;
+        if !abs_prefix.starts_with(&abs_root) {
+            return Err("family path escapes manifest root".into());
+        }
+        if let Some(ref canon_root) = canon_root
+            && existing_canonical(&prefix)?.is_some_and(|canon| !canon.starts_with(canon_root))
+        {
             return Err(LINK_ESCAPE.into());
         }
     }

@@ -340,6 +340,108 @@ fn dispatch_refuses_definitions_that_name_the_manifest_root() {
     }
 }
 
+#[test]
+fn dispatch_refuses_mid_path_drive_segments() {
+    let fixture = Fixture::new(r#"{"judge":"suite"}"#);
+    for path in [
+        format!("./{}:outside-secret.md", 'X'),
+        format!("sub/{}:/outside-secret.md", 'X'),
+        format!("sub/../{}:outside-secret.md#anchor", 'X'),
+    ] {
+        write_candidate(&fixture, ".", &path);
+        assert_dispatch(&fixture, &path, Some("must be relative"));
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn dispatch_refuses_win32_root_and_device_aliases() {
+    let fixture = Fixture::new(r#"{"judge":"suite"}"#);
+    for path in [".. ", "..."] {
+        write_candidate(&fixture, ".", path);
+        assert_dispatch(
+            &fixture,
+            path,
+            Some("selected observer has no definition path"),
+        );
+    }
+    for path in ["NUL", "sub/NUL", "NUL.", "sub/NUL/def.md"] {
+        write_candidate(&fixture, ".", path);
+        assert_dispatch(&fixture, path, Some("escapes manifest root"));
+    }
+    std::fs::create_dir_all(fixture.0.join("sub")).unwrap();
+    std::fs::write(fixture.0.join("sub/def.md"), "x").unwrap();
+    for path in ["observer.md", "sub/def.md", "sub/../observer.md#heading"] {
+        write_candidate(&fixture, ".", path);
+        assert_dispatch(&fixture, path, None);
+    }
+}
+
+#[test]
+fn nonfinite_constants_in_unused_fields_do_not_discard_manifest() {
+    let fixture = Fixture::new(r#"{"judge":"suite"}"#);
+    std::fs::write(
+        fixture.0.join("manifest.json"),
+        r#"{"repo":"r","unused_inf":Infinity,"unused_neg":-Infinity,"families":[{"id":"obs","kind":"observer","artifact_types":["image"],"path":"o.md","calibration":{"status":"ok","score":NaN}}]}"#,
+    )
+    .unwrap();
+    let result = fixture.route().unwrap();
+    assert!(
+        result["limits"].as_array().unwrap().is_empty(),
+        "{result:?}"
+    );
+    assert_eq!(result["observers"][0]["id"], "r/obs");
+    let output = fixture.dispatch("r/obs");
+    assert!(output.status.success(), "{output:?}");
+    let receipt: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(receipt["completion"], "complete");
+    assert_eq!(receipt["observer"]["id"], "r/obs");
+}
+
+#[test]
+fn numeric_repo_family_keys_match_python_decoded_str_identity() {
+    // Case A: repo 1E2 resolves hand-off naming 100.0/obs and completes dispatch.
+    let fixture = Fixture::new(r#"{"judge":"suite"}"#);
+    std::fs::write(
+        fixture.0.join("manifest.json"),
+        r#"{"repo":1E2,"families":[{"id":"obs","kind":"observer","artifact_types":["image"],"path":"obs.md"},{"id":"asm","kind":"assembler","artifact_types":["image"],"hand_offs":[{"interim":"draft","observers":["100.0/obs"]}]}]}"#,
+    )
+    .unwrap();
+    let result = fixture.route().unwrap();
+    assert!(
+        result["limits"].as_array().unwrap().is_empty(),
+        "{result:?}"
+    );
+    assert_eq!(result["observers"][0]["id"], "100.0/obs");
+    let output = fixture.dispatch("100.0/obs");
+    assert!(output.status.success(), "{output:?}");
+    let receipt: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(receipt["completion"], "complete");
+    assert_eq!(receipt["observer"]["id"], "100.0/obs");
+
+    // Case B: repos 1.0 and 1.00 denote the same family and replace in order.
+    std::fs::write(
+        fixture.index(),
+        r#"{"manifests":[{"path":"m1.json"},{"path":"m2.json"}]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        fixture.0.join("m1.json"),
+        r#"{"repo":1.0,"families":[{"id":"obs","kind":"observer","artifact_types":["image"],"name":"first","path":"o.md"}]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        fixture.0.join("m2.json"),
+        r#"{"repo":1.00,"families":[{"id":"obs","kind":"observer","artifact_types":["image"],"name":"second","path":"o.md"}]}"#,
+    )
+    .unwrap();
+    let merged = fixture.route().unwrap();
+    let obs = merged["observers"].as_array().unwrap();
+    assert_eq!(obs.len(), 1, "{merged:?}");
+    assert_eq!(obs[0]["id"], "1.0/obs");
+    assert_eq!(obs[0]["name"], "second");
+}
+
 #[cfg(windows)]
 const LINK_KINDS: [&str; 2] = ["junction", "symlink"];
 #[cfg(not(windows))]
